@@ -114,6 +114,7 @@
     VK_FUNC_MACRO(vkCmdCopyAccelerationStructureKHR)\
     VK_FUNC_MACRO(vkCmdBuildAccelerationStructuresKHR)\
     VK_FUNC_MACRO(vkCmdBuildPartitionedAccelerationStructuresNV)\
+    VK_FUNC_MACRO(vkCmdBuildClusterAccelerationStructureIndirectNV)\
 
 #define DECLARE_ENTRY(name) PFN_##name name = nullptr;
 

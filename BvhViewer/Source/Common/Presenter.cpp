@@ -377,7 +377,7 @@ void PopulateUi(PresenterNewFrameDesc& desc)
                     settings.windowOnTop = windowOnTop;
                 }
 
-                if (allowWireAndFrame && !isHeatmap)
+                if (allowWireAndFrame)
                 {
                     ImGui::Checkbox("Bary", &settings.enableBarycentricShading);
 
@@ -645,7 +645,6 @@ void PopulateUi(PresenterNewFrameDesc& desc)
                         blasDescPtr = nullptr;
                         blasDesc = {};
 
-#if defined( VIEWER_API_D3D12 )
                         if(mappedData->clusteredBlasAddr)
                         {
                             blasDesc.address = mappedData->clusteredBlasAddr;
@@ -659,7 +658,6 @@ void PopulateUi(PresenterNewFrameDesc& desc)
                             blasDesc.buildFlags = clusteredDesc.flags | AS_BUILD_FLAG_CLUSTERED;
                             blasDescPtr = &blasDesc;
                         }
-#endif //  VIEWER_API_D3D12
                     }
                     if(blasDescPtr == nullptr)
                     {

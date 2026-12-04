@@ -1,0 +1,325 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+ 
+#if defined( HLSL )
+#error "This Shader is GLSL only"
+#else // GLSL
+#extension GL_ARB_shading_language_include : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#include "GLSL_Bridge.h"
+#endif
+
+#include "CPU_Bridge.h"
+#include "HashMap.h"
+
+////////////////////////////////////////////////////////////////////////
+PUSH_CONSTANTS_BINDING( MULTI_INDIRECT_PUSH_CONSTANTS, gConstants, 0 )
+
+STORAGE_STRUCTURED_BUFFER_BINDING( uint,             inTemplateKey,  0 )
+STORAGE_STRUCTURED_BUFFER_BINDING( ClasBuildDescGPU, inTemplateData, 1 )
+
+STORAGE_STRUCTURED_BUFFER_BINDING( uint,             inClasKey,  2 )
+STORAGE_STRUCTURED_BUFFER_BINDING( ClasBuildDescGPU, inClasData, 3 )
+
+STORAGE_STRUCTURED_BUFFER_BINDING( uint,                 inBlasKey,  4 )
+STORAGE_STRUCTURED_BUFFER_BINDING( ClusteredBlasDescGPU, inBlasData, 5 )
+
+////////////////////////////////////////////////////////////////////////
+HASH_MAP_IMPLEMENTATION( Template, inTemplateKey, inTemplateData, ClasBuildDescGPU, gConstants.templateMapCapacity )
+HASH_MAP_IMPLEMENTATION( Clas, inClasKey, inClasData, ClasBuildDescGPU, gConstants.clasMapCapacity )
+HASH_MAP_IMPLEMENTATION( Blas, inBlasKey, inBlasData, ClusteredBlasDescGPU, gConstants.blasMapCapacity )
+
+////////////////////////////////////////////////////////////////////////
+BUFFER_REFERENCE( uint, gIndirecOpsCount, 4 )
+BUFFER_REFERENCE( uint64_t, gIndirectAddress, 8 ) // for resolving indirected inputs
+BUFFER_REFERENCE( uint64_t, gDestinationAddress, 8 )
+
+struct MultiIndirectOpDesc
+{
+    uint64_t countsAddr;
+    uint64_t inputAddr;
+    uint64_t dstAddr;
+};
+
+MultiIndirectOpDesc _MultiIndirectOpDesc()
+{
+    MultiIndirectOpDesc r;
+    r.countsAddr = 0;
+    r.inputAddr = 0;
+    r.dstAddr = 0;
+    return r;
+}
+
+uint64_t GetOpDestinationAddr( const uint64_t dstBufferStartAddr, const uint id )
+{
+    const uint destinationBufferStride = uint( gConstants.destinationBufferStride );
+    const uint64_t dstBufferAddr = destinationBufferStride * id + dstBufferStartAddr;
+    INIT_BUFFER_REFERENCE( uint64_t, gDestinationAddress, dstBufferAddr );
+    const uint64_t dstAddr = gDestinationAddress.data[ 0 ];
+    return dstAddr;
+}
+
+////////////////////////////////////////////////////////////////////////
+// Move
+////////////////////////////////////////////////////////////////////////
+struct MoveOpDesc
+{
+    uint64_t src;
+};
+BUFFER_REFERENCE( MoveOpDesc, gMoveOps, 8 );
+
+void OnMove( const MultiIndirectOpDesc desc, const uint id )
+{
+    const uint64_t dataAddr = desc.inputAddr + uint64_t( id ) * uint64_t( gConstants.inputBufferStride );
+    INIT_BUFFER_REFERENCE( MoveOpDesc, gMoveOps, dataAddr );
+    MoveOpDesc op = gMoveOps.data[ 0 ];
+    if( op.src == 0)
+        return;
+
+    const uint64_t dstAddr = GetOpDestinationAddr( desc.dstAddr, id );
+
+    // move type is defined by which hash map has capacity specified in the push constants
+
+    if( gConstants.templateMapCapacity != 0 )
+    {
+        ClasBuildDescGPU templateDesc = _ClasBuildDescGPU();
+        if( TemplateFind( U64toU2( op.src ), templateDesc ) == true )
+            TemplateInsert( U64toU2( dstAddr ), templateDesc );
+        return;
+    }
+
+    if( gConstants.clasMapCapacity != 0 )
+    {
+        ClasBuildDescGPU clasDesc = _ClasBuildDescGPU();
+        if( ClasFind( U64toU2( op.src ), clasDesc ) == true )
+            ClasInsert( U64toU2( dstAddr ), clasDesc );
+        return;
+    }
+
+    if( gConstants.blasMapCapacity != 0 )
+    {
+        ClusteredBlasDescGPU blasDesc = _ClusteredBlasDescGPU();
+        if( BlasFind( U64toU2( op.src ), blasDesc ) == true )
+            BlasInsert( U64toU2( dstAddr ), blasDesc );
+        return;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////
+// Build Cluster / Template
+////////////////////////////////////////////////////////////////////////
+struct BuildClusterOpDesc
+{
+    uint32_t   clusterID;
+    uint32_t   clusterFlags;
+
+    /*
+    uint32_t   triangleCount            : 9;
+    uint32_t   vertexCount              : 9;
+    uint32_t   positionTruncateBitCount : 6;
+    uint32_t   indexType                : 4;
+    uint32_t   opacityMicromapIndexType : 4;
+    */
+    uint32_t   packedData;
+
+    uint32_t   baseGeometryIndexAndGeometryFlags;
+    uint16_t   indexBufferStride;
+    uint16_t   vertexBufferStride;
+    uint16_t   geometryIndexAndFlagsBufferStride;
+    uint16_t   opacityMicromapIndexBufferStride;
+    uint64_t   indexBuffer;
+    uint64_t   vertexBuffer;
+    uint64_t   geometryIndexAndFlagsBuffer;
+    uint64_t   opacityMicromapArray;
+    uint64_t   opacityMicromapIndexBuffer;
+    //uint64_t instantiationBoundingBoxLimit;
+};
+
+BUFFER_REFERENCE( BuildClusterOpDesc, gClusterOps, 8 );
+
+void OnClasBuild( const MultiIndirectOpDesc desc, const uint id )
+{
+    const uint64_t dataAddr = desc.inputAddr + uint64_t( id ) * gConstants.inputBufferStride;
+    INIT_BUFFER_REFERENCE( BuildClusterOpDesc, gClusterOps, dataAddr );
+    BuildClusterOpDesc inDesc = gClusterOps.data[ 0 ];
+
+    const uint64_t dstAddr = GetOpDestinationAddr( desc.dstAddr, id );
+
+    UnpackedClasBuildDescGPU outData = _UnpackedClasBuildDescGPU( );
+    outData.hasOmm        = uint32_t( inDesc.opacityMicromapArray != 0 ? 1 : 0 );
+    outData.triangleCount = ( inDesc.packedData >> 0 ) & ( 0x1FF );
+    outData.vertexCount   = ( inDesc.packedData >> 9 ) & ( 0x1FF );
+
+    ClasBuildDescGPU outDataPacked = _PackClasBuildDesc( outData );
+    if( gConstants.templateMapCapacity != 0 )
+        TemplateInsert( U64toU2( dstAddr ), outDataPacked );
+    else if( gConstants.clasMapCapacity != 0 )
+        ClasInsert( U64toU2( dstAddr ), outDataPacked );
+}
+
+////////////////////////////////////////////////////////////////////////
+// Instantiation
+////////////////////////////////////////////////////////////////////////
+struct InstantiateOpDesc
+{
+    uint32_t clusterIdOffset;
+    /*
+    uint32_t geometryIndexOffset:24;
+    uint32_t reserved:8;
+    */
+    uint32_t packedData;
+
+    uint64_t clusterTemplateAddress;
+    uint64_t vertexBufferStartAddress;
+    uint64_t vertexBufferStride;
+};
+BUFFER_REFERENCE( InstantiateOpDesc, gInstantiateOps, 8 );
+
+void OnInstantiation( const MultiIndirectOpDesc desc, const uint id )
+{
+    const uint64_t dataAddr = desc.inputAddr + uint64_t( id ) * uint64_t( gConstants.inputBufferStride );
+    INIT_BUFFER_REFERENCE( InstantiateOpDesc, gInstantiateOps, dataAddr );
+    InstantiateOpDesc inDesc = gInstantiateOps.data[ 0 ];
+
+    const uint64_t dstAddr = GetOpDestinationAddr( desc.dstAddr, id );
+    ClasBuildDescGPU templateDesc = _ClasBuildDescGPU();
+    if( TemplateFind( U64toU2( inDesc.clusterTemplateAddress ), templateDesc ) != true )
+        return;
+
+    ClasBuildDescGPU clasDesc = templateDesc;
+    ClasInsert( U64toU2( dstAddr ), clasDesc );
+}
+
+////////////////////////////////////////////////////////////////////////
+// Build BLAS from Clusters
+////////////////////////////////////////////////////////////////////////
+struct BuildBlasOpDesc
+{
+    uint32_t clusterReferencesCount;
+    uint32_t clusterReferencesStride;
+    uint64_t clusterReferences;
+};
+BUFFER_REFERENCE( BuildBlasOpDesc, gBuildBlasOps, 8 );
+BUFFER_REFERENCE( uint64_t, ClusterAddresses, 8 );
+
+void OnBlasBuild( const MultiIndirectOpDesc desc, const uint id )
+{
+    const uint alignedClusterCount = Align( uint( gConstants.maxClasPerBlas ), CLAS_PARSE_SHDR_X );
+    const uint blasId = id / alignedClusterCount;
+    const uint64_t dstAddr = GetOpDestinationAddr( desc.dstAddr, blasId );
+
+    const uint blasSlot = BlasFindSlot( U64toU2( dstAddr ) );
+    if( blasSlot == HASH_MAP_INVALID_SLOT )
+        return;
+
+    const uint64_t dataAddr = desc.inputAddr + uint64_t( blasId ) * uint64_t( gConstants.inputBufferStride );
+    INIT_BUFFER_REFERENCE( BuildBlasOpDesc, gBuildBlasOps, dataAddr );
+    BuildBlasOpDesc inDesc = gBuildBlasOps.data[ 0 ];
+
+    const uint clusterId = id % gConstants.maxClasPerBlas;
+    if( clusterId >= inDesc.clusterReferencesCount )
+        return;
+
+    const uint64_t clusterDataAddr = inDesc.clusterReferences + clusterId * inDesc.clusterReferencesStride;
+    INIT_BUFFER_REFERENCE( uint64_t, ClusterAddresses, clusterDataAddr );
+    const uint64_t clasAddr = ClusterAddresses.data[ 0 ];
+
+    ClasBuildDescGPU clasDescPacked = _ClasBuildDescGPU();
+    if( ClasFind( U64toU2( clasAddr ), clasDescPacked ) != true )
+        return;
+
+    UnpackedClasBuildDescGPU clasDesc = _UnpackClasBuildDesc( clasDescPacked );
+    const uint numClusters = WAVE_SUM( 1u );
+    const uint numTriangles = WAVE_SUM( uint( clasDesc.triangleCount ) );
+    const uint numVertices = WAVE_SUM( uint( clasDesc.vertexCount ) );
+    const bool hasOmm = WAVE_ANY_TRUE( clasDesc.hasOmm != 0 );
+
+    if( WAVE_IS_FIRST_LANE() )
+    {
+        ATOMIC_ADD( inBlasData[ blasSlot ].numTriangles, numTriangles );
+        ATOMIC_ADD( inBlasData[ blasSlot ].numVertices, numVertices );
+        if( hasOmm )
+        {
+            ATOMIC_OR( inBlasData[ blasSlot ].flags, AS_BUILD_FLAG_HAS_OMM_CLUSTERS );
+            ATOMIC_ADD( inBlasData[ blasSlot ].numOmmClusters, numClusters );
+        }
+        else
+        {
+            ATOMIC_ADD( inBlasData[ blasSlot ].numClusters, numClusters );
+        }
+    }
+
+    if( clusterId == 0 )
+    {
+        inBlasData[ blasSlot ].updateFrameId = gConstants.frameId;
+        ATOMIC_OR( inBlasData[ blasSlot ].flags, uint( gConstants.buildFlags ) );
+    }
+
+}
+
+////////////////////////////////////////////////////////////////////////
+uint64_t GetBufferAddress(uint64_t inputAddr, bool isIndirected)
+{
+    if(!isIndirected || inputAddr == 0) return inputAddr;
+    INIT_BUFFER_REFERENCE( uint64_t, gIndirectAddress, inputAddr );
+    return gIndirectAddress.data[ 0 ];
+}
+
+#define OP_TYPE_MOVE_OBJECTS_NV                       uint32_t( 0 )
+#define OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV        uint32_t( 1 )
+#define OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV             uint32_t( 2 )
+#define OP_TYPE_BUILD_TRIANGLE_CLUSTER_TEMPLATE_NV    uint32_t( 3 )
+#define OP_TYPE_INSTANTIATE_TRIANGLE_CLUSTER_NV       uint32_t( 4 )
+
+////////////////////////////////////////////////////////////////////////
+#define X_SIZE CLAS_PARSE_SHDR_X
+#define Y_SIZE CLAS_PARSE_SHDR_Y
+BEGIN_MAIN( DECLARE_THREAD_GROUP_SIZE( X_SIZE, Y_SIZE, 1 ), DISPATCH_THREAD_ID_SEMANTIC( uint3, DTid ) )
+{
+    const uint id = DTid.x;
+    const bool isBlasBuild = gConstants.opType == OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+    const uint alignedClasPerBlasNum = isBlasBuild ? Align( uint( gConstants.maxClasPerBlas ), CLAS_PARSE_SHDR_X ) : 1;
+    uint maxCount = gConstants.maxArgCount * alignedClasPerBlasNum;
+    if( id >= maxCount || maxCount == 0 )
+        return;
+
+    MultiIndirectOpDesc desc = _MultiIndirectOpDesc();
+    desc.countsAddr = GetBufferAddress( gConstants.originalCountBufferAddr, _IsIndirectedCount( gConstants.packedBools ) );
+    if( desc.countsAddr != 0 )
+    {
+        INIT_BUFFER_REFERENCE( uint, gIndirecOpsCount, desc.countsAddr )
+        const uint indirectCount = gIndirecOpsCount.data[ 0 ];
+        maxCount = min( indirectCount * alignedClasPerBlasNum, maxCount );
+        if( id >= maxCount )
+            return;
+    }
+
+    desc.inputAddr = GetBufferAddress( gConstants.originalInputBufferAddr, _IsIndirectedInput( gConstants.packedBools ) );
+    desc.dstAddr = GetBufferAddress( gConstants.originalDestinationBufferAddr, _IsIndirectedDestination( gConstants.packedBools ) );
+
+    switch( uint32_t( gConstants.opType ) )
+    {
+        case OP_TYPE_MOVE_OBJECTS_NV:                       OnMove( desc, id );             break;
+        case OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV:        OnBlasBuild( desc, id );        break;
+        case OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV:
+        case OP_TYPE_BUILD_TRIANGLE_CLUSTER_TEMPLATE_NV:    OnClasBuild( desc, id );        break;
+        case OP_TYPE_INSTANTIATE_TRIANGLE_CLUSTER_NV:       OnInstantiation( desc, id );    break;
+        default: break;
+    }
+}
+END_MAIN

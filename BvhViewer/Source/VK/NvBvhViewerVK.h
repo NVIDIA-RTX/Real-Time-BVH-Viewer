@@ -27,6 +27,7 @@ BVHV_VK_STRUCT_FORWARD_DECLARATION(VkAccelerationStructureBuildGeometryInfoKHR)
 BVHV_VK_STRUCT_FORWARD_DECLARATION(VkAccelerationStructureBuildRangeInfoKHR)
 BVHV_VK_STRUCT_FORWARD_DECLARATION(VkCopyAccelerationStructureInfoKHR)
 BVHV_VK_STRUCT_FORWARD_DECLARATION(VkBuildPartitionedAccelerationStructureInfoNV)
+BVHV_VK_STRUCT_FORWARD_DECLARATION(VkClusterAccelerationStructureCommandsInfoNV)
 
 class NvBvhViewerVK : private NvBvhViewerCommon
 {
@@ -54,9 +55,9 @@ public:
         uint32_t numBufferedFrames;
 
         bool hasComputeQueue;         // caller device was created with compute queue
-        bool enableDescriptorBuffers; // mark if device has VK_EXT_descriptor_buffer enabled. REQUIRED for PTLAS visualization.
         bool enableLss;               // mark if device supports and requests Line Swept Spheres in RT shaders. VK_KHR_spirv_1_4 && VK_NV_ray_tracing_linear_swept_spheres.
         bool enablePositionFetch;     // mark if device has VK_KHR_ray_tracing_position_fetch enabled.
+        bool enableClusterRtas;       // mark if clustered geometry tracking is requested. Requires Spirv 1.3 support. VK_NV_cluster_acceleration_structure.
 
         // Viewer copies instance description buffers for several visualization modes. If this buffer gets modified after TLAS build, those modes won't work correctly.
         // In case of inline rendering render commands on TLAS builds will be appended to the host's commandBuffers. Pipeline state will become dirty.
@@ -90,6 +91,7 @@ public:
     // functions to call right After the corresponding VK API functions. Return value is explained in InitDesc::enableInlineRendering
     bool OnBuildAccelerationStructures(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos);
     bool OnBuildPartitionedAccelerationStructuresNV(VkCommandBuffer commandBuffer, const VkBuildPartitionedAccelerationStructureInfoNV* pBuildInfo);
+    bool OnBuildClusterAccelerationStructureIndirectNV(VkCommandBuffer commandBuffer, const VkClusterAccelerationStructureCommandsInfoNV* pCommandInfos);
     void OnCopyAccelerationStructure(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR* pInfo);
 
     // call OnQueueSubmit right Before QueueSubmit on the host. Process QueueSubmitResult. See comments for QueueSubmitResult fields for more details.

@@ -51,7 +51,6 @@ bool CleanupRegistry(HKEY base)
 
     if (result != ERROR_SUCCESS)
     {
-        // TODO: LOG
         return false;
     }
 
@@ -74,7 +73,6 @@ bool CleanupRegistry(HKEY base)
 
         if (result != ERROR_SUCCESS)
         {
-            // TODO: LOG
             return false;
         }
 
@@ -99,7 +97,6 @@ bool CleanupRegistry(HKEY base)
 
         if (result != ERROR_SUCCESS)
         {
-            // TODO: LOG
             success = false;
         }
     }
@@ -124,7 +121,6 @@ bool IsLayerInstalled(std::string layerPath, bool& found)
 
     if (res != ERROR_SUCCESS)
     {
-        // TODO: LOG
         return false;
     }
 
@@ -148,7 +144,6 @@ bool IsLayerInstalled(std::string layerPath, bool& found)
 
         if (res != ERROR_SUCCESS)
         {
-            // TODO: LOG
             return false;
         }
 
@@ -179,13 +174,11 @@ bool InstallLayerForRegistryKey(const HKEY baseKey, const fs::path& layerPath)
 
         if (res != ERROR_SUCCESS)
         {
-            // TODO: LOG
             return false;
         }
     }
     else if (res != ERROR_SUCCESS)
     {
-        // TODO: LOG
         return false;
     }
 
@@ -196,7 +189,6 @@ bool InstallLayerForRegistryKey(const HKEY baseKey, const fs::path& layerPath)
 
     if (res != ERROR_SUCCESS)
     {
-        // TODO: LOG
         return false;
     }
 
@@ -205,7 +197,6 @@ bool InstallLayerForRegistryKey(const HKEY baseKey, const fs::path& layerPath)
 
     if (success && !found)
     {
-        //TODO: LOG
         return false;
     }
 
@@ -241,7 +232,6 @@ EXPORT uint32_t SamplerVulkan_EnableLayer(SamplerConnection* bvhViewerConnection
         { // recreate the json each session to be safe
             if(fs::remove(layerPath) == false)
             {
-                // TODO: LOG
                 return 0;
             }
         }
@@ -275,7 +265,6 @@ EXPORT uint32_t SamplerVulkan_EnableLayer(SamplerConnection* bvhViewerConnection
         const HANDLE handle = CreateFileW(layerPath.c_str(), GENERIC_WRITE, share, nullptr, CREATE_ALWAYS, access, NULL);
         if (handle == INVALID_HANDLE_VALUE)
         {
-            // TODO: LOG
             return 0;
         }
 
@@ -286,7 +275,6 @@ EXPORT uint32_t SamplerVulkan_EnableLayer(SamplerConnection* bvhViewerConnection
 
         if (written != bufferSize)
         {
-            // TODO: LOG
             return 0;
         }
     }
@@ -296,7 +284,6 @@ EXPORT uint32_t SamplerVulkan_EnableLayer(SamplerConnection* bvhViewerConnection
         InstallLayerForRegistryKey(HKEY_LOCAL_MACHINE, layerPath);
         if(user == false)
         { // installation must succeed for user. clean up registry
-            // TODO: LOG
             SamplerVulkan_DisableLayer(bvhViewerConnection);
             return 0;
         }

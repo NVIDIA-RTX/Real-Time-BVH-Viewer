@@ -16,25 +16,22 @@
 #include "NvBvhViewerDispatchTableVK.h"
 #include "imgui_impl_vulkan.h"
 
-#if defined(_DEBUG)
-    #define VK_RESULT_CALL(statement, failValue) assert(statement == VK_SUCCESS)
-#else
-    #define VK_RESULT_CALL(statement, failValue) \
-    {\
-        VkResult vkResult = statement;\
-        if (vkResult != VK_SUCCESS) \
-        { \
-            if (m_LogMessageCallback)\
-            {\
-                const size_t messageBufferSize = 128; \
-                char messageBuffer[messageBufferSize] = {}; \
-                snprintf(messageBuffer, messageBufferSize, "%s failed: VkResult(%d)", #statement, int(vkResult)); \
-                m_LogMessageCallback(NvBvhViewerCommon::MessageType::Error, messageBuffer); \
-            }\
-            return failValue;\
-        };\
-    }
-#endif
+#define VK_RESULT_CALL(statement, failValue) \
+{\
+    VkResult vkResult = statement;\
+    if (vkResult != VK_SUCCESS) \
+    { \
+        if (g_LogMessageCallback)\
+        {\
+            const size_t messageBufferSize = 128; \
+            char messageBuffer[messageBufferSize] = {}; \
+            snprintf(messageBuffer, messageBufferSize, "%s failed: VkResult(%d)", #statement, int(vkResult)); \
+            g_LogMessageCallback(NvBvhViewerCommon::MessageType::Error, messageBuffer); \
+        }\
+        assert(#statement && vkResult == VK_SUCCESS);\
+        return failValue;\
+    };\
+}
 
 #define VK_RESULT_BOOL(statement) VK_RESULT_CALL(statement, false)
 
@@ -51,29 +48,29 @@ struct TlasDesc
 {
     VkCommandBuffer updateCommandBuffer = nullptr;
 
-    VkAccelerationStructureKHR accelerationStructure = nullptr;
+    VkDeviceAddress tlasAddress = 0;
     VkDeviceAddress instanceDescsBufferAddress = 0;
 
     VkDeviceAddress indirectOpsAddr = 0;
     VkDeviceAddress indirectOpsCountAddr = 0;
-    VkDeviceAddress ptlasAddr = 0;
 
     VkBuildAccelerationStructureFlagsKHR flags = 0;
     uint32_t numInstances = 0;
 
-    VkDescriptorSet descriptorSets[uint32_t(Pipelines::Count)] = {};
-    VkBuffer descriptorBuffers[uint32_t(Pipelines::Count)] = {};
-    uint64_t descriptorBufferSizes[uint32_t(Pipelines::Count)] = {};
-    uint64_t descriptorBufferMemoryOffsets[uint32_t(Pipelines::Count)] = {};
-
     void Reset()
     {
         updateCommandBuffer = nullptr;
-        accelerationStructure = nullptr;
+        tlasAddress = 0;
         instanceDescsBufferAddress = 0;
         flags = 0;
         numInstances = 0;
     }
+};
+
+struct DescriptorSetPool
+{
+    std::vector<VkDescriptorSet> free;
+    std::unordered_map<uint64_t, VkDescriptorSet> busy;
 };
 
 struct FrameDesc
@@ -81,19 +78,32 @@ struct FrameDesc
     TlasDesc tlases[c_MaxTlasPerFrame] = {};
     uint64_t readbackOffset = 0;
     uint32_t tlasOffset = 0;
-    uint32_t commandBufferOffset = 0;
+    uint32_t renderSubmitOffset = 0;
     uint32_t numBlasBuilds = 0;
 
     VkFence renderFences[c_MaxTlasPerFrame];
     VkFence presentFence;
 
+    MultiIndirectPushConstantsLayout miPushConstants = {};
+    DescriptorSetPool descriptorSetPools[uint32_t(Pipelines::Count)];
+
     void Reset()
     {
         for (uint32_t i = 0; i < c_MaxTlasPerFrame; ++i)
+        {
             tlases[i].Reset();
+            renderFences[i] = VK_NULL_HANDLE;
+        }
+
+        for(uint32_t i = 0; i < uint32_t(Pipelines::Count); ++i)
+        {
+            for(auto& b : descriptorSetPools[i].busy)
+                descriptorSetPools[i].free.push_back(b.second);
+            descriptorSetPools[i].busy.clear();
+        }
 
         tlasOffset = 0;
-        commandBufferOffset = 0;
+        renderSubmitOffset = 0;
         numBlasBuilds = 0;
         readbackOffset = 0;
     }
@@ -101,8 +111,8 @@ struct FrameDesc
 
 struct DescriptorRangeDesc
 {
-    std::vector< uint8_t > data;
-    std::vector< DescriptorBindingDesc > bindings;
+    std::vector<uint8_t> data;
+    std::vector<DescriptorBindingDesc> bindings;
     VkWriteDescriptorSetAccelerationStructureKHR rtasDescriptorWrites = {};
     uint32_t baseBindingId;
     VkDescriptorType type;
@@ -116,15 +126,16 @@ struct PipelineDescVk
     VkShaderModule shaderModule = nullptr;
     VkPipelineLayout pipelineLayout = nullptr;
     VkDescriptorSetLayout descriptorSetLayout = nullptr;
-    bool hasPushConstants = false;
+    BvhViewerResources pushConstants = BvhViewerResources::Count;
 };
 
-struct ViewerBufferDesc
+struct ViewerBuffer
 {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkBufferView view = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceAddress address = 0;
+
     uint64_t totalSize = 0;
     uint64_t elementNum = 0;
     uint64_t elementStride = 0;
@@ -140,7 +151,7 @@ struct ViewerBufferDesc
     bool isDynamic = false;
 };
 
-struct ViewerImageDesc
+struct ViewerImage
 {
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
@@ -155,8 +166,14 @@ struct ViewerImageDesc
 
 struct CommandBuffer
 {
-    VkCommandPool pool;
-    VkCommandBuffer buffer;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer buffer = VK_NULL_HANDLE;
+};
+
+struct ImageState
+{
+    VkAccessFlagBits access = VK_ACCESS_NONE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
 struct VkPresenter
@@ -171,6 +188,7 @@ struct VkPresenter
     std::vector<VkSemaphore> renderSemaphores = {};
     std::vector<VkSemaphore> acquireSemaphores = {};
     std::vector<VkFence> fences = {};
+    std::vector<ImageState> imageStates = {};
 
     VkRenderPass renderPass = nullptr;
     VkPipeline pipeline = nullptr;
@@ -192,6 +210,19 @@ struct VkPresenter
     uint32_t swapChainHeight = 0;
 };
 
+enum class HashMaps
+{
+    Tempate, Clas, Blas, Count
+};
+
+struct GpuHashMap
+{
+    ViewerBuffer data;
+    ViewerBuffer keys;
+    uint64_t dataOffset;
+    uint32_t capacity;
+};
+
 struct InternalContext
 {
 public:
@@ -201,6 +232,7 @@ public:
     void RenderTlas(VkCommandBuffer commandBuffer, uint32_t bufferedFrameId, uint32_t tlasId);
     void RenderTlasDeferred(VkFence& frameFence, VkCommandBuffer& commandBuffer, ViewerQueueType queueType, uint32_t bufferedFrameId, uint32_t tlasId);
     void RenderPresenter(void* window, std::atomic_flag& lock);
+    bool ProcessClusterOperation(VkCommandBuffer commandBuffer, const VkClusterAccelerationStructureCommandsInfoNV& info);
 
     bool CreateBackend();
     bool CreatePresenter(void* window);
@@ -211,6 +243,8 @@ public:
     void DestroySwapChain();
     void DestroyPresenter();
 
+    MultiIndirectPushConstantsLayout GetMiPushConstants(const VkClusterAccelerationStructureCommandsInfoNV& info, const uint32_t frameId);
+
 private:
     bool CreatePipelines();
     bool CreateBufferPool();
@@ -219,21 +253,21 @@ private:
     bool CreateCommandBuffer(uint32_t graphicsQueueFamily, CommandBuffer& commandBuffer);
     void CreateAndBeginCommandBuffer(VkDevice vkDevice, uint32_t graphicsQueueFamily, CommandBuffer& commandBuffer);
 
-    bool CreateBuffer(ViewerBufferDesc& buffer);
-    ViewerBufferDesc& GetBuffer(BvhViewerResources resource, uint32_t frameId, uint32_t tlasId);
-    bool ResizeRenderImage(ViewerImageDesc& image, VkCommandBuffer commandBuffer);
-    void GrowDynamicBuffer(ViewerBufferDesc& buffer, uint64_t newSize);
+    bool CreateBuffer(ViewerBuffer& buffer);
+    ViewerBuffer& GetBuffer(BvhViewerResources resource, uint32_t frameId, uint32_t tlasId);
+    bool ResizeRenderImage(ViewerImage& image, VkCommandBuffer commandBuffer);
+    void GrowDynamicBuffer(ViewerBuffer& buffer, uint64_t newSize);
     void UpdateObjectPool(bool force);
     void CopyFeedbackBuffer(VkCommandBuffer vkCommandBuffer, uint32_t bufferedFrameId, uint32_t tlasId);
-    bool PreparePipeline(VkCommandBuffer commandBuffer, uint32_t pipelineId, uint32_t bufferedFrameId, uint32_t tlasId);
+    bool PreparePipeline(VkCommandBuffer commandBuffer, Pipelines pipeline, uint32_t bufferedFrameId, uint32_t tlasId);
     bool PreparePipelineViaDescriptorPool(VkCommandBuffer commandBuffer, uint32_t pipelineId, uint32_t bufferedFrameId, uint32_t tlasId);
-    bool PreparePipelineViaDescriptorBuffer(VkCommandBuffer commandBuffer, uint32_t pipelineId, uint32_t bufferedFrameId, uint32_t tlasId);
+    GpuHashMap& Get(HashMaps map);
 
 public:
     struct
     {
-        std::vector<ViewerBufferDesc> buffers;
-        std::vector<ViewerImageDesc> images;
+        std::vector<ViewerBuffer> buffers;
+        std::vector<ViewerImage> images;
 
         std::vector<CommandBuffer> commandBuffers[uint32_t(ViewerQueueType::Count)];
         std::vector<VkFence> fences;
@@ -241,8 +275,10 @@ public:
 
         uint32_t perBufferTypeOffsets[uint32_t(BvhViewerResources::NumBuffers)];
 
-        std::vector<ViewerBufferDesc> staleBuffers;
-        std::vector<ViewerImageDesc> staleImages;
+        std::vector<ViewerBuffer> staleBuffers;
+        std::vector<ViewerImage> staleImages;
+
+        GpuHashMap hashMaps[uint32_t(HashMaps::Count)];
     } m_ObjectPool = {};
 
     BlasTracker m_BlasTracker = {};
@@ -269,8 +305,8 @@ public:
     bool m_EnableLss = false;
     bool m_DispatchTableInited = false;
     bool m_Inline = false;
-    bool m_DescriptorBufferExtOn = false;
     bool m_EnablePositionFetch = false;
+    bool m_EnableMultiIndirect = false;
 
 private:
     VkPresenter m_Presenter;
@@ -280,7 +316,6 @@ private:
 
     PipelineDescVk m_Pipelines[uint32_t(Pipelines::Count)] = {};
     VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
-    VkDeviceMemory m_DescriptorBufferMemory = VK_NULL_HANDLE;
 
     uint32_t vkQueueFamilies[uint32_t(ViewerQueueType::Count)] = {};
     uint32_t m_GpuUploadBufferedId = 0;
@@ -288,16 +323,17 @@ private:
 
 inline uint32_t GetMemoryType(VkPhysicalDevice vkPhysicalDevice, uint32_t requestedMemoryType, uint32_t excludedMemoryTypes);
 inline VkDescriptorType GetVkDescriptorType(const DescriptorTypes viewerType);
-VkDescriptorBufferInfo GetDescriptorBufferInfo(const ViewerBufferDesc& bufferDesc);
+VkDescriptorBufferInfo GetDescriptorBufferInfo(const ViewerBuffer& bufferDesc);
 
-void DestroyViewerImage(VkDevice vkDevice, ViewerImageDesc& image, VkAllocationCallbacks* vkAllocator);
-void DestroyViewerBuffer(VkDevice vkDevice, ViewerBufferDesc& buffer, VkAllocationCallbacks* vkAllocator);
+void DestroyViewerImage(VkDevice vkDevice, ViewerImage& image, VkAllocationCallbacks* vkAllocator);
+void DestroyViewerBuffer(VkDevice vkDevice, ViewerBuffer& buffer, VkAllocationCallbacks* vkAllocator);
 
-inline VkBufferMemoryBarrier FillBufferBarrier(const ViewerBufferDesc& buffer, VkAccessFlagBits accessBefore, VkAccessFlagBits accessAfter);
+inline VkBufferMemoryBarrier FillBufferBarrier(const ViewerBuffer& buffer, VkAccessFlagBits accessBefore, VkAccessFlagBits accessAfter);
 inline VkImageMemoryBarrier FillImageBarrier(VkImage image, VkAccessFlagBits accessBefore, VkImageLayout layoutBefore, VkAccessFlagBits accessAfter, VkImageLayout layoutAfter);
 
-inline void AfterTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage);
-inline void BeforeTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage);
+inline void BeforeTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage, ImageState& swapChainState);
+inline void AfterTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage, ImageState& swapChainState);
+inline void GlobalBarrier(VkCommandBuffer commandBuffer);
 
 #pragma region [ Impl ]
 inline uint32_t GetMemoryType(VkPhysicalDevice vkPhysicalDevice, uint32_t requestedMemoryType, uint32_t excludedMemoryTypes)
@@ -321,8 +357,6 @@ VkDescriptorType GetVkDescriptorType(const DescriptorTypes viewerType)
 {
     switch (viewerType)
     {
-    case DescriptorTypes::Tlas:
-        return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     case DescriptorTypes::TypedBuffer:
         return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     case DescriptorTypes::StructuredBuffer:
@@ -349,10 +383,32 @@ VkDescriptorType GetVkDescriptorType(const DescriptorTypes viewerType)
     return VkDescriptorType::VK_DESCRIPTOR_TYPE_MAX_ENUM;
 }
 
-ViewerBufferDesc& InternalContext::GetBuffer(BvhViewerResources resource, uint32_t bufferedFrameId, uint32_t tlasId)
+ViewerBuffer& InternalContext::GetBuffer(BvhViewerResources resource, uint32_t bufferedFrameId, uint32_t tlasId)
 {
+    if(resource >= BvhViewerResources::MiStart && resource <= BvhViewerResources::MiEnd)
+    {
+        switch(resource)
+        {
+            case BvhViewerResources::MiTemplateKeysBuffer:
+                return Get(HashMaps::Tempate).keys;
+            case BvhViewerResources::MiTemplateDataBuffer:
+                return Get(HashMaps::Tempate).data;
+
+            case BvhViewerResources::MiClasKeysBuffer:
+                return Get(HashMaps::Clas).keys;
+            case BvhViewerResources::MiClasDataBuffer:
+                return Get(HashMaps::Clas).data;
+
+            case BvhViewerResources::MiBlasKeysBuffer:
+                return Get(HashMaps::Blas).keys;
+            case BvhViewerResources::MiBlasDataBuffer:
+                return Get(HashMaps::Blas).data;
+            default: break;
+        }
+    }
+
     const uint32_t bufferLinearId = GetBufferResourceLinearId(resource);
-    ViewerBufferDesc* buffers = m_ObjectPool.buffers.data() + m_ObjectPool.perBufferTypeOffsets[bufferLinearId];
+    ViewerBuffer* buffers = m_ObjectPool.buffers.data() + m_ObjectPool.perBufferTypeOffsets[bufferLinearId];
 
     BufferGroup bufferGroup = buffers[0].group;
     const bool perTlas = bufferGroup == BufferGroup::PerTlas;
@@ -365,7 +421,7 @@ ViewerBufferDesc& InternalContext::GetBuffer(BvhViewerResources resource, uint32
     return buffers[bufferId];
 }
 
-VkDescriptorBufferInfo GetDescriptorBufferInfo(const ViewerBufferDesc& bufferDesc)
+VkDescriptorBufferInfo GetDescriptorBufferInfo(const ViewerBuffer& bufferDesc)
 {
     VkDescriptorBufferInfo info = {};
     info.buffer = bufferDesc.buffer;
@@ -374,7 +430,7 @@ VkDescriptorBufferInfo GetDescriptorBufferInfo(const ViewerBufferDesc& bufferDes
     return info;
 }
 
-void DestroyViewerBuffer(VkDevice vkDevice, ViewerBufferDesc& buffer, VkAllocationCallbacks* vkAllocator)
+void DestroyViewerBuffer(VkDevice vkDevice, ViewerBuffer& buffer, VkAllocationCallbacks* vkAllocator)
 {
     SAFE_VK_RELEASE(vkDestroyBufferView, vkDevice, buffer.view, vkAllocator);
     SAFE_VK_RELEASE(vkDestroyBuffer, vkDevice, buffer.buffer, vkAllocator);
@@ -383,7 +439,7 @@ void DestroyViewerBuffer(VkDevice vkDevice, ViewerBufferDesc& buffer, VkAllocati
     buffer = {};
 }
 
-void DestroyViewerImage(VkDevice vkDevice, ViewerImageDesc& image, VkAllocationCallbacks* vkAllocator)
+void DestroyViewerImage(VkDevice vkDevice, ViewerImage& image, VkAllocationCallbacks* vkAllocator)
 {
     SAFE_VK_RELEASE(vkDestroyImageView, vkDevice, image.view, vkAllocator);
     SAFE_VK_RELEASE(vkDestroyImage, vkDevice, image.image, vkAllocator);
@@ -487,6 +543,16 @@ void InternalContext::DestroyBackend()
         m_ObjectPool.staticMemories.resize(0); m_ObjectPool.staticMemories.shrink_to_fit();
     }
 
+    { // hash maps
+        for(uint32_t i = 0; i < uint32_t(std::size(m_ObjectPool.hashMaps)); ++i)
+        {
+            DestroyViewerBuffer(vkDevice, m_ObjectPool.hashMaps[i].keys, vkAllocator);
+            DestroyViewerBuffer(vkDevice, m_ObjectPool.hashMaps[i].data, vkAllocator);
+            m_ObjectPool.hashMaps[i].capacity = 0;
+            m_ObjectPool.hashMaps[i].dataOffset = 0;
+        }
+    }
+
     { // pipelines
         SAFE_VK_RELEASE(vkDestroyDescriptorPool, vkDevice, m_DescriptorPool, vkAllocator);
 
@@ -508,13 +574,6 @@ void InternalContext::DestroyBackend()
 
             SAFE_VK_RELEASE(vkDestroyShaderModule, vkDevice, pipeline.shaderModule, vkAllocator);
         }
-
-    }
-    { // null descriptor sets
-        for (uint32_t i = 0; i < uint32_t(m_Frames.size()); ++i)
-            for (uint32_t tlasId = 0; tlasId < c_MaxTlasPerFrame; ++tlasId)
-                for (uint32_t pipelineId = 0; pipelineId < uint32_t(Pipelines::Count); ++pipelineId)
-                    m_Frames[i].tlases[tlasId].descriptorSets[pipelineId] = VK_NULL_HANDLE;
 
     }
 
@@ -671,22 +730,11 @@ bool InternalContext::CreatePresenter(void* window)
 {
     VkPresenter& p = m_Presenter;
 
-    #if defined(WIN32)
-        { // create Win32 VK Surface
-            VkWin32SurfaceCreateInfoKHR createInfo = {};
-            createInfo.hinstance = GetModuleHandle(NULL);
-            createInfo.hwnd = GetWindowHandle(window);
-            createInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-            VK_RESULT_BOOL(vkCreateWin32SurfaceKHR(vkInstance, &createInfo, vkAllocator, &p.surface));
-        }
-    #else
-        { // Create Wayland VK Surface
-            VkWaylandSurfaceCreateInfoKHR waylandSurfaceInfo = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
-            //waylandSurfaceInfo.display = (wl_display*);
-            //waylandSurfaceInfo.surface = (wl_surface*);
-            VkResult vkResult = vkCreateWaylandSurfaceKHR(vkInstance, &waylandSurfaceInfo, vkAllocator, &p.surface);
-        }
-    #endif
+    VkWin32SurfaceCreateInfoKHR createInfo = {};
+    createInfo.hinstance = GetModuleHandle(NULL);
+    createInfo.hwnd = GetWindowHandle(window);
+    createInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    VK_RESULT_BOOL(vkCreateWin32SurfaceKHR(vkInstance, &createInfo, vkAllocator, &p.surface));
 
     { // check physical device support
         VkBool32 result = 0;
@@ -771,13 +819,13 @@ bool InternalContext::CreatePresenter(void* window)
     return true;
 }
 
-ViewerBufferDesc GetBufferResourceDesc(BvhViewerResources bufferResource, uint32_t numBufferedFrames, VkPhysicalDevice vkPhysicalDevice)
+ViewerBuffer GetBufferResourceDesc(BvhViewerResources bufferResource, uint32_t numBufferedFrames, VkPhysicalDevice vkPhysicalDevice)
 {
     (void)numBufferedFrames;
     const uint32_t c_DefaultCount = 50 * 1000;
     const BufferGroup group = GetBufferGroup(bufferResource);
 
-    ViewerBufferDesc desc = {};
+    ViewerBuffer desc = {};
     desc.elementNum = 1;
     desc.memoryTypeId = VK_MAX_MEMORY_TYPES;
     desc.isDynamic = bufferResource >= BvhViewerResources::DynamicBuffersBegin && bufferResource <= BvhViewerResources::DynamicBuffersEnd;
@@ -848,18 +896,14 @@ ViewerBufferDesc GetBufferResourceDesc(BvhViewerResources bufferResource, uint32
         desc.usageFlags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         break;
     }
-    case BvhViewerResources::OutputTexture:
-    case BvhViewerResources::IndirectOpsArgs:
-    case BvhViewerResources::IndirectOpsCountInternal:
-    case BvhViewerResources::RenderPushConstants:
-    case BvhViewerResources::PtlasIndirectPushConstants:
     case BvhViewerResources::Tlas:
-    case BvhViewerResources::InstanceDescExternal:
-    case BvhViewerResources::IndirectOpsBufferExternal:
-    case BvhViewerResources::IndirectOpsCountExternal:
-    case BvhViewerResources::IndirectOpsData:
-    case BvhViewerResources::GpuVendorReserved:
-    case BvhViewerResources::Count:
+    {
+        desc.elementNum = 1;
+        desc.elementStride = sizeof(uint64_t);
+        desc.memoryTypeId = GetMemoryType(vkPhysicalDevice, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        desc.usageFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        break;
+    }
     default: break;
     }
 
@@ -868,7 +912,7 @@ ViewerBufferDesc GetBufferResourceDesc(BvhViewerResources bufferResource, uint32
     return desc;
 }
 
-bool InternalContext::CreateBuffer(ViewerBufferDesc& buffer)
+bool InternalContext::CreateBuffer(ViewerBuffer& buffer)
 {
     VkBufferCreateInfo bufferCreateInfo = {};
     bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -911,14 +955,6 @@ bool InternalContext::CreateBuffer(ViewerBufferDesc& buffer)
         VK_RESULT_BOOL(vkBindBufferMemory(vkDevice, buffer.buffer, buffer.memory, 0));
     }
 
-    if(m_DescriptorBufferExtOn)
-    { // get gpuva in case of descriptor buffer usage
-        VkBufferDeviceAddressInfo bufferAddressInfo = {};
-        bufferAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        bufferAddressInfo.buffer = buffer.buffer;
-        buffer.address = vkGetBufferDeviceAddress(vkDevice, &bufferAddressInfo);
-    }
-
     // create view if needed
     if (buffer.typeFormat == VK_FORMAT_UNDEFINED)
         return true; // not required
@@ -943,20 +979,17 @@ bool InternalContext::CreateBufferPool()
     for (uint32_t i = 0; i < uint32_t(BvhViewerResources::NumBuffers); ++i)
     { // Buffer Resources
         const BvhViewerResources resource = GetBufferResourceFromLinearId(i);
-        ViewerBufferDesc templateDesc = GetBufferResourceDesc(resource, m_NumBufferedFrames, vkPhysicalDevice);
+        ViewerBuffer templateDesc = GetBufferResourceDesc(resource, m_NumBufferedFrames, vkPhysicalDevice);
         uint32_t numBuffers = GetBufferResourceCount(resource, m_NumBufferedFrames);
 
         if (templateDesc.memoryTypeId == VK_MAX_MEMORY_TYPES)
             return false;
 
-        if(m_DescriptorBufferExtOn)
-            templateDesc.usageFlags |= VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT;
-
         const uint32_t firstBuffer = uint32_t(m_ObjectPool.buffers.size());
         uint64_t totalSize = 0;
         for (uint32_t j = 0; j < numBuffers; ++j)
         {
-            ViewerBufferDesc buffer = templateDesc;
+            ViewerBuffer buffer = templateDesc;
             if (CreateBuffer(buffer) == false)
                 return false;
 
@@ -982,7 +1015,7 @@ bool InternalContext::CreateBufferPool()
             VK_RESULT_BOOL(vkAllocateMemory(vkDevice, &memoryAllocateInfo, vkAllocator, &memory));
         }
 
-        ViewerBufferDesc* buffers = &m_ObjectPool.buffers[firstBuffer];
+        ViewerBuffer* buffers = &m_ObjectPool.buffers[firstBuffer];
         { // bind buffer object to memory
             for (uint64_t j = 0; j < numBuffers; ++j)
                 VK_RESULT_BOOL(vkBindBufferMemory(vkDevice, buffers[j].buffer, memory, j * buffers[j].totalSize));
@@ -993,17 +1026,8 @@ bool InternalContext::CreateBufferPool()
         {
             buffers[j].memory = memory;
             buffers[j].offsetInMemory = uint64_t(j) * buffers[j].totalSize;
-
-            if(m_DescriptorBufferExtOn)
-            { // get gpuva in case of descriptor buffer usage
-                VkBufferDeviceAddressInfo bufferAddressInfo = {};
-                bufferAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-                bufferAddressInfo.buffer = buffers[j].buffer;
-                buffers[j].address = vkGetBufferDeviceAddress(vkDevice, &bufferAddressInfo);
-            }
         }
     }
-
     return true;
 }
 
@@ -1026,7 +1050,7 @@ bool InternalContext::CreatePipelines()
             instanceCopyShaderModuleCreateInfo.pNext = nullptr;
             instanceCopyShaderModuleCreateInfo.flags = 0;
 
-            const uint32_t permutationId = GetPermutationId(Pipelines(pipelineId), m_EnableLss, m_EnablePositionFetch);
+            const uint32_t permutationId = GetPermutationId(Pipelines(pipelineId), m_EnableLss, m_EnablePositionFetch, m_EnableMultiIndirect);
             const ShaderDesc& shaderPermutation = pipeline.shaderPermutations[permutationId];
             instanceCopyShaderModuleCreateInfo.pCode = (uint32_t*)shaderPermutation.code;
             instanceCopyShaderModuleCreateInfo.codeSize = shaderPermutation.codeSize;
@@ -1052,7 +1076,8 @@ bool InternalContext::CreatePipelines()
                     pushConstantRange.offset = 0;
                     pushConstantRange.size = static_cast<uint32_t>(bindingDesc.stride);
                     pushConstantRanges.push_back(pushConstantRange);
-                    viewerPipelineDesc.hasPushConstants = true;
+                    assert(viewerPipelineDesc.pushConstants == BvhViewerResources::Count);
+                    viewerPipelineDesc.pushConstants = bindingDesc.resource;
                 }
                 else
                 {
@@ -1069,7 +1094,6 @@ bool InternalContext::CreatePipelines()
 
                     switch (bindingDesc.type)
                     {
-                    case DescriptorTypes::Tlas:
                     case DescriptorTypes::TypedBuffer:
                     case DescriptorTypes::StructuredBuffer:
                     case DescriptorTypes::RawBuffer:
@@ -1118,7 +1142,7 @@ bool InternalContext::CreatePipelines()
             VkDescriptorSetLayoutCreateInfo descriptorSetLayoutInfo = {};
             descriptorSetLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
             descriptorSetLayoutInfo.pNext = nullptr;
-            descriptorSetLayoutInfo.flags = m_DescriptorBufferExtOn ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0;
+            descriptorSetLayoutInfo.flags = 0;
             descriptorSetLayoutInfo.bindingCount = (uint32_t)vkBindings.size();
             descriptorSetLayoutInfo.pBindings = vkBindings.data();
             VK_RESULT_BOOL(vkCreateDescriptorSetLayout(vkDevice, &descriptorSetLayoutInfo, vkAllocator, &viewerPipelineDesc.descriptorSetLayout));
@@ -1131,7 +1155,6 @@ bool InternalContext::CreatePipelines()
                 sizeof(VkDescriptorBufferInfo),
                 sizeof(VkDescriptorImageInfo),
                 sizeof(VkBufferView),
-                sizeof(VkAccelerationStructureKHR),
             };
 
             size_t maxStride = 0;
@@ -1168,7 +1191,7 @@ bool InternalContext::CreatePipelines()
             VkComputePipelineCreateInfo computePipelineCreateInfo = {};
             computePipelineCreateInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
             computePipelineCreateInfo.pNext = nullptr;
-            computePipelineCreateInfo.flags = m_DescriptorBufferExtOn ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0;
+            computePipelineCreateInfo.flags = 0;
             computePipelineCreateInfo.basePipelineHandle = nullptr;
             computePipelineCreateInfo.basePipelineIndex = -1;
             computePipelineCreateInfo.stage = pipelineShaderStageCreateInfo;
@@ -1186,52 +1209,21 @@ bool InternalContext::CreatePipelines()
         }
     }
 
-    if(m_DescriptorBufferExtOn == false)
-    { // create descriptor pool
-        for(size_t id = 0; id < descriptorPoolSizes.size(); ++id)
-            descriptorPoolSizes[id].descriptorCount *= m_NumBufferedFrames * c_MaxTlasPerFrame;
-
-        VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
-        descriptorPoolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        descriptorPoolCreateInfo.pNext = nullptr;
-        descriptorPoolCreateInfo.flags = 0;
-        descriptorPoolCreateInfo.maxSets = m_NumBufferedFrames * c_MaxTlasPerFrame * uint32_t(Pipelines::Count);
-        descriptorPoolCreateInfo.poolSizeCount = (uint32_t)descriptorPoolSizes.size();
-        descriptorPoolCreateInfo.pPoolSizes = descriptorPoolSizes.data();
-        VK_RESULT_BOOL(vkCreateDescriptorPool(vkDevice, &descriptorPoolCreateInfo, vkAllocator, &m_DescriptorPool));
+    const uint32_t countHeadRoom = 128;
+    for (size_t id = 0; id < descriptorPoolSizes.size(); ++id)
+    {
+        descriptorPoolSizes[id].descriptorCount *= m_NumBufferedFrames * c_MaxTlasPerFrame;
+        descriptorPoolSizes[id].descriptorCount += countHeadRoom;
     }
-    else
-    { // alocate memory for desecriptorBuffers
-        VkPhysicalDeviceDescriptorBufferPropertiesEXT descBufferProps{};
-        descBufferProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
 
-        VkPhysicalDeviceProperties2 deviceProperties{};
-        deviceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        deviceProperties.pNext = &descBufferProps;
-        vkGetPhysicalDeviceProperties2(vkPhysicalDevice, &deviceProperties);
-
-        uint64_t totalSize = 0;
-        for(uint32_t pipelineId = 0; pipelineId < uint32_t(Pipelines::Count); ++pipelineId)
-        {
-            PipelineDescVk& pipeline = m_Pipelines[pipelineId];
-            VkDeviceSize layoutSize = 0;
-            vkGetDescriptorSetLayoutSizeEXT(vkDevice, pipeline.descriptorSetLayout, &layoutSize);
-            layoutSize = Align(layoutSize, descBufferProps.descriptorBufferOffsetAlignment);
-            totalSize += layoutSize;
-        }
-        totalSize *= m_NumBufferedFrames * c_MaxTlasPerFrame;
-
-        VkMemoryAllocateFlagsInfo flags = {};
-        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-
-        VkMemoryAllocateInfo memoryAllocateInfo = {};
-        memoryAllocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        memoryAllocateInfo.pNext = &flags;
-        memoryAllocateInfo.memoryTypeIndex = GetMemoryType(vkPhysicalDevice, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        memoryAllocateInfo.allocationSize = totalSize;
-        VK_RESULT_BOOL(vkAllocateMemory(vkDevice, &memoryAllocateInfo, vkAllocator, &m_DescriptorBufferMemory));
-    }
+    VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
+    descriptorPoolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    descriptorPoolCreateInfo.pNext = nullptr;
+    descriptorPoolCreateInfo.flags = 0;
+    descriptorPoolCreateInfo.maxSets = m_NumBufferedFrames * c_MaxTlasPerFrame * uint32_t(Pipelines::Count) + countHeadRoom;
+    descriptorPoolCreateInfo.poolSizeCount = (uint32_t)descriptorPoolSizes.size();
+    descriptorPoolCreateInfo.pPoolSizes = descriptorPoolSizes.data();
+    VK_RESULT_BOOL(vkCreateDescriptorPool(vkDevice, &descriptorPoolCreateInfo, vkAllocator, &m_DescriptorPool));
 
     return true;
 }
@@ -1265,7 +1257,7 @@ bool InternalContext::CreateBackend()
 
         if (vkQueueFamilies[uint32_t(ViewerQueueType::Graphics)] == uint32_t(~0))
         {
-            LogMessage(NvBvhViewerCommon::MessageType::Error, "NvBvhViewerVK::Impl::CreateBackend: device has no Graphics Queue (?)");
+            LogError("NvBvhViewerVK::Impl::CreateBackend: device has no Graphics Queue (?)");
             return false;
         }
     }
@@ -1295,7 +1287,7 @@ bool InternalContext::CreateBackend()
         }
         m_ObjectPool.buffers.reserve(numBuffersTotal);
 
-        m_ObjectPool.images.resize(tlasCount, ViewerImageDesc()); // image creation will be handled in-place
+        m_ObjectPool.images.resize(tlasCount, ViewerImage()); // image creation will be handled in-place
     }
 
     if (CreateBufferPool() == false)
@@ -1324,6 +1316,68 @@ bool InternalContext::CreateBackend()
         }
     }
 
+    {
+        const uint64_t budget = m_EnableMultiIndirect ? 64 * 1024 * 1024 : 256;
+        const uint64_t blasBudget = budget >> 1;
+        const uint64_t templateBudget = budget >> 3;
+        const uint64_t clasBudget = budget - templateBudget - blasBudget;
+
+        VkDeviceMemory hashMapMemory = VK_NULL_HANDLE;
+        { // allocate memory for hash maps
+            VkMemoryAllocateFlagsInfo flags = {};
+            flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+            VkMemoryAllocateInfo memoryAllocateInfo = {};
+            memoryAllocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            memoryAllocateInfo.pNext = &flags;
+            memoryAllocateInfo.memoryTypeIndex = GetMemoryType(vkPhysicalDevice, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            memoryAllocateInfo.allocationSize = budget;
+            VK_RESULT_BOOL(vkAllocateMemory(vkDevice, &memoryAllocateInfo, vkAllocator, &hashMapMemory));
+            m_ObjectPool.staticMemories.push_back(hashMapMemory);
+        }
+
+        auto CreateHashMap = [&](const HashMaps entry, const uint64_t size, const size_t stride, uint64_t& offset) -> bool
+            {
+                GpuHashMap& map = m_ObjectPool.hashMaps[uint32_t(entry)];
+                const uint64_t count = std::min<uint64_t>(size / (sizeof(uint64_t) + stride), uint64_t(1) << 31);
+                map.capacity = static_cast<uint32_t>(count);
+                const uint64_t keysSize = count * sizeof(uint64_t);
+
+                {
+                    ViewerBuffer& keysBuffer = map.keys;
+                    keysBuffer.elementStride = sizeof(uint32_t);
+                    keysBuffer.totalSize = keysSize;
+                    keysBuffer.usageFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    if (CreateBuffer(keysBuffer) == false)
+                        return false;
+                }
+                {
+                    ViewerBuffer& dataBuffer = map.data;
+                    dataBuffer.elementStride = stride;
+                    dataBuffer.totalSize = size - map.keys.totalSize;
+                    dataBuffer.usageFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    if (CreateBuffer(dataBuffer) == false)
+                        return false;
+                }
+
+                VK_RESULT_BOOL(vkBindBufferMemory(vkDevice, map.keys.buffer, hashMapMemory, offset));
+                VK_RESULT_BOOL(vkBindBufferMemory(vkDevice, map.data.buffer, hashMapMemory, offset + map.keys.totalSize));
+
+                offset += map.keys.totalSize;
+                offset += map.data.totalSize;
+                return true;
+            };
+
+        bool check = true;
+        uint64_t offset = 0;
+        check = check && CreateHashMap(HashMaps::Blas, blasBudget, sizeof(ClusteredBlasDescGPU), offset);
+        check = check && CreateHashMap(HashMaps::Tempate, templateBudget, sizeof(ClasBuildDescGPU), offset);
+        check = check && CreateHashMap(HashMaps::Clas, clasBudget, sizeof(ClasBuildDescGPU), offset);
+        if(check != true)
+            return false;
+    }
+
     { // init render camera
         float3 pos = float3(0.0f, 0.0f, 0.0f);
         float3 lookAt = float3(0.0f, 1.0f, 0.0f);
@@ -1332,7 +1386,6 @@ bool InternalContext::CreateBackend()
         cameraDesc.aspectRatio = float(*m_OutputWidth) / float(*m_OutputHeight);
         m_Camera.Update(cameraDesc);
     }
-
     return true;
 }
 
@@ -1352,7 +1405,7 @@ inline VkImageMemoryBarrier FillImageBarrier(VkImage image, VkAccessFlagBits acc
     return barrier;
 }
 
-inline VkBufferMemoryBarrier FillBufferBarrier(const ViewerBufferDesc& buffer, VkAccessFlagBits accessBefore, VkAccessFlagBits accessAfter)
+inline VkBufferMemoryBarrier FillBufferBarrier(const ViewerBuffer& buffer, VkAccessFlagBits accessBefore, VkAccessFlagBits accessAfter)
 {
     VkBufferMemoryBarrier barrier = {};
     barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1372,7 +1425,7 @@ void InternalContext::UpdateObjectPool(bool force)
     const uint32_t frameId = GetFrameId();
     for (size_t i = m_ObjectPool.staleBuffers.size(); i > 0;)
     {
-        ViewerBufferDesc& buffer = m_ObjectPool.staleBuffers[--i];
+        ViewerBuffer& buffer = m_ObjectPool.staleBuffers[--i];
         bool ready = (frameId - buffer.staleFrameId) > m_NumBufferedFrames * 2;
         if (ready || force)
         {
@@ -1383,7 +1436,7 @@ void InternalContext::UpdateObjectPool(bool force)
     }
     for (size_t i = m_ObjectPool.staleImages.size(); i > 0;)
     {
-        ViewerImageDesc& image = m_ObjectPool.staleImages[--i];
+        ViewerImage& image = m_ObjectPool.staleImages[--i];
         bool ready = (frameId - image.staleFrameId) > m_NumBufferedFrames * 2;
         if (ready || force)
         {
@@ -1394,7 +1447,7 @@ void InternalContext::UpdateObjectPool(bool force)
 
 }
 
-void InternalContext::GrowDynamicBuffer(ViewerBufferDesc& buffer, uint64_t newSize)
+void InternalContext::GrowDynamicBuffer(ViewerBuffer& buffer, uint64_t newSize)
 {
     if (buffer.memoryTypeId == VK_MAX_MEMORY_TYPES || buffer.isDynamic == false)
         return;
@@ -1408,8 +1461,8 @@ void InternalContext::GrowDynamicBuffer(ViewerBufferDesc& buffer, uint64_t newSi
         m_ObjectPool.staleBuffers.push_back(buffer);
     }
 
-    ViewerBufferDesc settingsCopy = buffer;
-    buffer = ViewerBufferDesc();
+    ViewerBuffer settingsCopy = buffer;
+    buffer = ViewerBuffer();
     buffer.elementStride = settingsCopy.elementStride;
     buffer.memoryTypeId = settingsCopy.memoryTypeId;
     buffer.typeFormat = settingsCopy.typeFormat;
@@ -1466,7 +1519,7 @@ bool InternalContext::ResizeSwapChain()
         p.swapChainImages.resize(p.imageCount);
         VK_RESULT_BOOL(vkGetSwapchainImagesKHR(vkDevice, p.swapChain, &p.imageCount, p.swapChainImages.data()));
     }
-    { // create image views and submit barriers
+    { // create image views and reset state tracking
         VkImageViewCreateInfo viewCreateInfo = {};
         viewCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         viewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1475,29 +1528,15 @@ bool InternalContext::ResizeSwapChain()
         VkImageSubresourceRange imageRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         viewCreateInfo.subresourceRange = imageRange;
 
-        CommandBuffer tmpCommandBuffer = {};
-        CreateAndBeginCommandBuffer(vkDevice, vkQueueFamilies[uint32_t(ViewerQueueType::Graphics)], tmpCommandBuffer);
-
         p.swapChainImageViews.resize(p.imageCount);
         std::vector<VkImageMemoryBarrier> barriers(p.imageCount);
         for (uint32_t i = 0; i < p.imageCount; i++)
         {
             viewCreateInfo.image = p.swapChainImages[i];
             VK_RESULT_BOOL(vkCreateImageView(vkDevice, &viewCreateInfo, vkAllocator, &p.swapChainImageViews[i]));
-            barriers[i] = FillImageBarrier(p.swapChainImages[i], VK_ACCESS_NONE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
-        vkCmdPipelineBarrier(tmpCommandBuffer.buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, p.imageCount, barriers.data());
-
-        VkSubmitInfo submitInfo = {};
-        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &tmpCommandBuffer.buffer;
-        vkEndCommandBuffer(tmpCommandBuffer.buffer);
-        vkQueueSubmit(vkGraphicsPresentQueue, 1, &submitInfo, VK_NULL_HANDLE);
-        vkDeviceWaitIdle(vkDevice);
-
-        vkFreeCommandBuffers(vkDevice, tmpCommandBuffer.pool, 1, &tmpCommandBuffer.buffer);
-        vkDestroyCommandPool(vkDevice, tmpCommandBuffer.pool, vkAllocator);
+        p.imageStates.clear();
+        p.imageStates.resize(p.imageCount, ImageState());
     }
     { // create frame buffers
         p.framebuffers.resize(p.imageCount);
@@ -1521,7 +1560,7 @@ bool InternalContext::ResizeSwapChain()
     return true;
 }
 
-bool InternalContext::ResizeRenderImage(ViewerImageDesc& image, VkCommandBuffer commandBuffer)
+bool InternalContext::ResizeRenderImage(ViewerImage& image, VkCommandBuffer commandBuffer)
 { // lock and wait for idle before this func
     if (image.width == *m_OutputWidth && image.height == *m_OutputHeight)
         return true;
@@ -1595,15 +1634,25 @@ bool InternalContext::ResizeRenderImage(ViewerImageDesc& image, VkCommandBuffer 
     return true;
 }
 
-inline void BeforeTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage)
+inline void GlobalBarrier(VkCommandBuffer commandBuffer)
+{
+    VkMemoryBarrier memoryBarrier = {};
+    memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    memoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    memoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+}
+
+inline void BeforeTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage, ImageState& swapChainState)
 {
     VkImageMemoryBarrier tlasImageBarrier = FillImageBarrier(tlasRenderImage,
         VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
         VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
-    VkImageMemoryBarrier swapChainImageBarrier = FillImageBarrier(swapChainImage,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    ImageState swapChainStateAfter = {};
+    swapChainStateAfter.access = VK_ACCESS_TRANSFER_WRITE_BIT;
+    swapChainStateAfter.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkImageMemoryBarrier swapChainImageBarrier = FillImageBarrier(swapChainImage, swapChainState.access, swapChainState.layout, swapChainStateAfter.access, swapChainStateAfter.layout);
 
     VkImageMemoryBarrier imageBarriers[ ] =
     {
@@ -1612,17 +1661,19 @@ inline void BeforeTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage t
     };
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
         0, nullptr, 0, nullptr, (uint32_t)std::size(imageBarriers), imageBarriers);
+    swapChainState = swapChainStateAfter;
 }
 
-inline void AfterTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage)
+inline void AfterTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tlasRenderImage, VkImage swapChainImage, ImageState& swapChainState)
 {
     VkImageMemoryBarrier tlasImageBarrier = FillImageBarrier(tlasRenderImage,
         VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 
-    VkImageMemoryBarrier swapChainImageBarrier = FillImageBarrier(swapChainImage,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    ImageState swapChainStateAfter = {};
+    swapChainStateAfter.access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+    swapChainStateAfter.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkImageMemoryBarrier swapChainImageBarrier = FillImageBarrier(swapChainImage, swapChainState.access, swapChainState.layout, swapChainStateAfter.access, swapChainStateAfter.layout);
 
     VkImageMemoryBarrier imageBarriers[ ] =
     {
@@ -1631,6 +1682,7 @@ inline void AfterTlasCopyImageBarriers(VkCommandBuffer commandBuffer, VkImage tl
     };
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
         0, nullptr, 0, nullptr, (uint32_t)std::size(imageBarriers), imageBarriers);
+    swapChainState = swapChainStateAfter;
 }
 
 bool InternalContext::PreparePipelineViaDescriptorPool(VkCommandBuffer commandBuffer, uint32_t pipelineId, uint32_t bufferedFrameId, uint32_t tlasId)
@@ -1638,10 +1690,66 @@ bool InternalContext::PreparePipelineViaDescriptorPool(VkCommandBuffer commandBu
     PipelineDescVk& vkPipelineDesc = m_Pipelines[pipelineId];
     FrameDesc& frame = m_Frames[bufferedFrameId];
     TlasDesc& tlas = frame.tlases[tlasId];
-    VkDescriptorSet& descriptorSet = tlas.descriptorSets[pipelineId];
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, vkPipelineDesc.pipeline);
 
-    if (descriptorSet == nullptr)
+    uint64_t descriptorSetKey = (uint64_t(bufferedFrameId) | (uint64_t(tlasId) << 32));
+    const uint32_t numDescriptorRanges = uint32_t(vkPipelineDesc.descriptorRanges.size());
+    for (uint32_t rangeId = 0; rangeId < numDescriptorRanges; ++rangeId)
+    { // pre allocate data for descriptor writes
+        DescriptorRangeDesc& range = vkPipelineDesc.descriptorRanges[rangeId];
+
+        uint64_t rangeKey = uint64_t(range.baseBindingId) | (uint64_t(range.numDescriptors) << 32);
+        for (uint32_t bindingId = 0; bindingId < (uint32_t)range.bindings.size(); ++bindingId)
+        {
+            DescriptorBindingDesc& bindingDesc = range.bindings[bindingId];
+            BvhViewerResources resource = bindingDesc.resource;
+            uint64_t bindingKey = 0;
+            switch (bindingDesc.type)
+            {
+            case DescriptorTypes::TypedBuffer:
+            case DescriptorTypes::RawBuffer:
+            case DescriptorTypes::ConstantBuffer:
+            case DescriptorTypes::StructuredBuffer:
+            case DescriptorTypes::StorageStructuredBuffer:
+            case DescriptorTypes::StorageTypedBuffer:
+            {
+                bindingKey = uint64_t(GetBuffer(resource, bufferedFrameId, tlasId).buffer);
+                if(resource == BvhViewerResources::Tlas) bindingKey = tlas.tlasAddress;
+                break;
+            }
+            case DescriptorTypes::StorageTexture:
+            {
+                uint32_t linearId = bufferedFrameId * c_MaxTlasPerFrame + tlasId;
+                bindingKey = uint64_t(m_ObjectPool.images[linearId].image);
+                break;
+            }
+            case DescriptorTypes::PushConstants:
+            case DescriptorTypes::Count:
+                break;
+            default: break;
+            }
+            rangeKey = rangeKey ^ bindingKey;
+        }
+        descriptorSetKey = descriptorSetKey * 0x10003143DABull ^ rangeKey;
+    }
+
+    VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+    DescriptorSetPool& descriptorSetPool = frame.descriptorSetPools[pipelineId];
+    auto it = descriptorSetPool.busy.find(descriptorSetKey);
+    if(it != descriptorSetPool.busy.end())
+    {
+        descriptorSet = it->second;
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, vkPipelineDesc.pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+        return true;
+    }
+
+    if(descriptorSetPool.free.empty() == false)
+    {
+        descriptorSet = descriptorSetPool.free.back();
+        descriptorSetPool.free.pop_back();
+    }
+
+    if (descriptorSet == VK_NULL_HANDLE)
     {
         VkDescriptorSetAllocateInfo descriptorSetAllocateInfo = {};
         descriptorSetAllocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1652,9 +1760,9 @@ bool InternalContext::PreparePipelineViaDescriptorPool(VkCommandBuffer commandBu
         VK_RESULT_BOOL(vkAllocateDescriptorSets(vkDevice, &descriptorSetAllocateInfo, &descriptorSet));
     }
 
-    const uint32_t numDescriptorRanges = uint32_t(vkPipelineDesc.descriptorRanges.size());
-    std::vector<VkWriteDescriptorSet> descriptorSetWrites(numDescriptorRanges);
+    descriptorSetPool.busy.insert(std::pair<uint64_t, VkDescriptorSet>(descriptorSetKey, descriptorSet));
 
+    std::vector<VkWriteDescriptorSet> descriptorSetWrites(numDescriptorRanges);
     for (uint32_t rangeId = 0; rangeId < numDescriptorRanges; ++rangeId)
     { // pre allocate data for descriptor writes
         DescriptorRangeDesc& range = vkPipelineDesc.descriptorRanges[rangeId];
@@ -1670,38 +1778,34 @@ bool InternalContext::PreparePipelineViaDescriptorPool(VkCommandBuffer commandBu
         for (uint32_t bindingId = 0; bindingId < (uint32_t)range.bindings.size(); ++bindingId)
         {
             DescriptorBindingDesc& bindingDesc = range.bindings[bindingId];
+            BvhViewerResources resource = bindingDesc.resource;
             switch (bindingDesc.type)
             {
-            case DescriptorTypes::Tlas:
-            { // only 1 tlas is supported
-                VkWriteDescriptorSetAccelerationStructureKHR& rtasWrite = range.rtasDescriptorWrites;
-                rtasWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
-                rtasWrite.pNext = nullptr;
-                rtasWrite.accelerationStructureCount = range.numDescriptors;
-
-                VkAccelerationStructureKHR* pTlases = (VkAccelerationStructureKHR*)range.data.data();
-                rtasWrite.pAccelerationStructures = pTlases;
-                pTlases[bindingId] = tlas.accelerationStructure;
-                write.pNext = &rtasWrite;
-                break;
-            }
-
-            case DescriptorTypes::StorageTypedBuffer:
-            {
-                VkBufferView* ptr = (VkBufferView*)range.data.data();
-                ptr[bindingId] = GetBuffer(bindingDesc.resource, bufferedFrameId, tlasId).view;
-                write.pTexelBufferView = ptr;
-                break;
-            }
             case DescriptorTypes::TypedBuffer:
             case DescriptorTypes::RawBuffer:
             case DescriptorTypes::ConstantBuffer:
             case DescriptorTypes::StructuredBuffer:
             case DescriptorTypes::StorageStructuredBuffer:
             {
+                ViewerBuffer& buffer = GetBuffer(resource, bufferedFrameId, tlasId);
+                if(resource == BvhViewerResources::Tlas)
+                {
+                    void* mappedMemory = nullptr;
+                    VK_RESULT_BOOL(vkMapMemory(vkDevice, buffer.memory, buffer.offsetInMemory, buffer.totalSize, 0, &mappedMemory));
+                    memcpy(mappedMemory, &tlas.tlasAddress, sizeof(VkDeviceAddress));
+                    vkUnmapMemory(vkDevice, buffer.memory);
+                }
+
                 VkDescriptorBufferInfo* ptr = (VkDescriptorBufferInfo*)range.data.data();
                 write.pBufferInfo = ptr;
-                ptr[bindingId] = GetDescriptorBufferInfo(GetBuffer(bindingDesc.resource, bufferedFrameId, tlasId));
+                ptr[bindingId] = GetDescriptorBufferInfo(buffer);
+                break;
+            }
+            case DescriptorTypes::StorageTypedBuffer:
+            {
+                VkBufferView* ptr = (VkBufferView*)range.data.data();
+                ptr[bindingId] = GetBuffer(resource, bufferedFrameId, tlasId).view;
+                write.pTexelBufferView = ptr;
                 break;
             }
             case DescriptorTypes::StorageTexture:
@@ -1728,196 +1832,37 @@ bool InternalContext::PreparePipelineViaDescriptorPool(VkCommandBuffer commandBu
     return true;
 }
 
-bool InternalContext::PreparePipelineViaDescriptorBuffer(VkCommandBuffer commandBuffer, uint32_t pipelineId, uint32_t bufferedFrameId, uint32_t tlasId)
+bool InternalContext::PreparePipeline(VkCommandBuffer commandBuffer, Pipelines pipeline, uint32_t bufferedFrameId, uint32_t tlasId)
 {
-    PipelineDescVk& vkPipelineDesc = m_Pipelines[pipelineId];
-    FrameDesc& frame = m_Frames[bufferedFrameId];
-    TlasDesc& tlas = frame.tlases[tlasId];
-    VkBuffer& descriptorBuffer = tlas.descriptorBuffers[pipelineId];
-
-    VkPhysicalDeviceDescriptorBufferPropertiesEXT descBufferProps{};
-    descBufferProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
-
-    VkPhysicalDeviceProperties2 deviceProperties{};
-    deviceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    deviceProperties.pNext = &descBufferProps;
-    vkGetPhysicalDeviceProperties2(vkPhysicalDevice, &deviceProperties);
-
-    if(descriptorBuffer == nullptr)
-    { // create descriptor buffer and bind it to the memory
-        VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptorBufferProps{};
-        descriptorBufferProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
-
-        VkPhysicalDeviceProperties2 props2{};
-        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props2.pNext = &descriptorBufferProps;
-        vkGetPhysicalDeviceProperties2(vkPhysicalDevice, &props2);
-
-        VkDeviceSize descriptorBufferSize = 0;
-        vkGetDescriptorSetLayoutSizeEXT(vkDevice, vkPipelineDesc.descriptorSetLayout, &descriptorBufferSize);
-        descriptorBufferSize = Align(descriptorBufferSize, descriptorBufferProps.descriptorBufferOffsetAlignment);
-
-        VkBufferCreateInfo bufferInfo{};
-        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size = descriptorBufferSize;
-        bufferInfo.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        VK_RESULT_BOOL(vkCreateBuffer(vkDevice, &bufferInfo, nullptr, &descriptorBuffer));
-
-        uint64_t perPipelineOffsets[uint32_t(Pipelines::Count)];
-        uint64_t perTlasStride = 0;
-        uint64_t perFrameStride = 0;
-        for (uint32_t i = 0; i < uint32_t(Pipelines::Count); ++i)
-        {
-            PipelineDescVk& pipeline = m_Pipelines[i];
-            perPipelineOffsets[i] = perTlasStride;
-            vkGetDescriptorSetLayoutSizeEXT(vkDevice, pipeline.descriptorSetLayout, &tlas.descriptorBufferSizes[i]);
-            tlas.descriptorBufferSizes[i] = Align(tlas.descriptorBufferSizes[i], descBufferProps.descriptorBufferOffsetAlignment);
-            perTlasStride += tlas.descriptorBufferSizes[i];
-        }
-        perFrameStride = perTlasStride * c_MaxTlasPerFrame;
-        tlas.descriptorBufferMemoryOffsets[pipelineId] = perFrameStride * uint64_t(bufferedFrameId) + perTlasStride * uint64_t(tlasId) + perPipelineOffsets[pipelineId];
-        VK_RESULT_BOOL(vkBindBufferMemory(vkDevice, descriptorBuffer, m_DescriptorBufferMemory, tlas.descriptorBufferMemoryOffsets[pipelineId]));
-    }
-
-    void* mappedData = nullptr;
-    VK_RESULT_BOOL(vkMapMemory(vkDevice, m_DescriptorBufferMemory, tlas.descriptorBufferMemoryOffsets[pipelineId], tlas.descriptorBufferSizes[pipelineId], 0, &mappedData));
-    for (uint32_t rangeId = 0; rangeId < uint32_t(vkPipelineDesc.descriptorRanges.size()); ++rangeId)
-    { // fill up the descriptor buffer
-        DescriptorRangeDesc& range = vkPipelineDesc.descriptorRanges[rangeId];
-        for (uint32_t bindingId = 0; bindingId < (uint32_t)range.bindings.size(); ++bindingId)
-        {
-            DescriptorBindingDesc& bindingDesc = range.bindings[bindingId];
-            uint64_t descriptorSize = 0;
-            VkDescriptorGetInfoEXT getInfo = {};
-            getInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
-            getInfo.type = GetVkDescriptorType(bindingDesc.type);
-
-            VkDeviceSize bindingOffset = 0;
-            vkGetDescriptorSetLayoutBindingOffsetEXT(vkDevice, vkPipelineDesc.descriptorSetLayout, range.baseBindingId + bindingId, &bindingOffset);
-
-            bool isBuffer = true;
-
-            switch (bindingDesc.type)
-            {
-            case DescriptorTypes::Tlas:
-            {
-                if(tlas.accelerationStructure)
-                {
-                    VkAccelerationStructureDeviceAddressInfoKHR info = {};
-                    info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
-                    info.accelerationStructure = tlas.accelerationStructure;
-                    getInfo.data.accelerationStructure = vkGetAccelerationStructureDeviceAddressKHR(vkDevice, &info);
-
-                }
-                else if(tlas.ptlasAddr)
-                    getInfo.data.accelerationStructure = tlas.ptlasAddr;
-
-                vkGetDescriptorEXT(vkDevice, &getInfo, descBufferProps.accelerationStructureDescriptorSize, (uint8_t*)mappedData + bindingOffset);
-                isBuffer = false;
-                break;
-            }
-            case DescriptorTypes::StorageTexture:
-            {
-                uint32_t linearId = bufferedFrameId * c_MaxTlasPerFrame + tlasId;
-                VkImageView view = m_ObjectPool.images[linearId].view;
-
-                VkDescriptorImageInfo imageInfo = {};
-                imageInfo.sampler = VK_NULL_HANDLE; // Can be VK_NULL_HANDLE if just a sampled/storage image
-                imageInfo.imageView = view;
-                imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL; // Must match actual 
-
-                getInfo.data.pStorageImage = &imageInfo;
-                vkGetDescriptorEXT(vkDevice, &getInfo, descBufferProps.storageImageDescriptorSize, (uint8_t*)mappedData + bindingOffset);
-                isBuffer = false;
-                break;
-            }
-            case DescriptorTypes::StorageTypedBuffer:
-            {
-                descriptorSize = descBufferProps.storageTexelBufferDescriptorSize;
-                break;
-            }
-            case DescriptorTypes::ConstantBuffer:
-            {
-                descriptorSize = descBufferProps.uniformBufferDescriptorSize;
-                break;
-            }
-            case DescriptorTypes::TypedBuffer:
-            case DescriptorTypes::RawBuffer:
-            case DescriptorTypes::StructuredBuffer:
-            case DescriptorTypes::StorageStructuredBuffer:
-            {
-                descriptorSize = descBufferProps.storageBufferDescriptorSize;
-                break;
-            }
-            case DescriptorTypes::PushConstants:
-            case DescriptorTypes::Count:
-                isBuffer = false;
-                break;
-            default: break;
-            }
-
-            if(isBuffer == false)
-                continue;
-
-            const ViewerBufferDesc& bufferDesc = GetBuffer(bindingDesc.resource, bufferedFrameId, tlasId);
-
-            VkDescriptorAddressInfoEXT addressInfo = {};
-            addressInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
-            addressInfo.address = bufferDesc.address;
-            addressInfo.range = bufferDesc.totalSize;
-            addressInfo.format = bufferDesc.typeFormat;
-
-            if(bindingDesc.type == DescriptorTypes::ConstantBuffer)
-                getInfo.data.pUniformBuffer = &addressInfo;
-            else
-                getInfo.data.pStorageBuffer = &addressInfo;
-
-            vkGetDescriptorEXT(vkDevice, &getInfo, descriptorSize, (uint8_t*)mappedData + bindingOffset);
-        }
-    }
-    vkUnmapMemory(vkDevice, m_DescriptorBufferMemory);
-
-    { // set the descriptor buffer to the command buffer
-        VkBufferDeviceAddressInfo bufferAddressInfo = {};
-        bufferAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        bufferAddressInfo.buffer = descriptorBuffer;
-        VkDeviceAddress descriptorBufferAddress = vkGetBufferDeviceAddress(vkDevice, &bufferAddressInfo);
-
-        VkDescriptorBufferBindingInfoEXT bindingInfo{};
-        bindingInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
-        bindingInfo.address = descriptorBufferAddress;
-        bindingInfo.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
-        vkCmdBindDescriptorBuffersEXT(commandBuffer, 1, &bindingInfo);
-
-        uint32_t bufferIndex = 0;
-        VkDeviceSize bufferOffset = 0;
-        vkCmdSetDescriptorBufferOffsetsEXT(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, vkPipelineDesc.pipelineLayout, 0, 1, &bufferIndex, &bufferOffset);
-    }
-
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, vkPipelineDesc.pipeline);
-    return true;
-}
-
-bool InternalContext::PreparePipeline(VkCommandBuffer commandBuffer, uint32_t pipelineId, uint32_t bufferedFrameId, uint32_t tlasId)
-{
-    bool pipelineSet = false;
-    if (m_DescriptorBufferExtOn)
-        pipelineSet = PreparePipelineViaDescriptorBuffer(commandBuffer, pipelineId, bufferedFrameId, tlasId);
-    else
-        pipelineSet = PreparePipelineViaDescriptorPool(commandBuffer, pipelineId, bufferedFrameId, tlasId);
-
-    if (!m_Pipelines[pipelineId].hasPushConstants || pipelineSet == false)
+    const uint32_t pipelineId = uint32_t(pipeline);
+    bool pipelineSet = PreparePipelineViaDescriptorPool(commandBuffer, pipelineId, bufferedFrameId, tlasId);
+    if (pipelineSet == false)
         return pipelineSet;
 
     PipelineDescVk& vkPipelineDesc = m_Pipelines[pipelineId];
     FrameDesc& frame = m_Frames[bufferedFrameId];
     TlasDesc& tlas = frame.tlases[tlasId];
-    PushConstantsLayout pushConstants = {};
-    pushConstants.instanceDescBufferAddress = uint64_t(tlas.instanceDescsBufferAddress);
-    pushConstants.numInstances = tlas.numInstances;
-    pushConstants.indirectOpsBufferAddress = tlas.indirectOpsAddr;
-    pushConstants.indirectOpsCountAddress = tlas.indirectOpsCountAddr;
-    vkCmdPushConstants(commandBuffer, vkPipelineDesc.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstantsLayout), &pushConstants);
+
+    // set push constants
+    switch(vkPipelineDesc.pushConstants)
+    {
+    case BvhViewerResources::RenderPushConstants:
+    {
+        PushConstantsLayout pushConstants = {};
+        pushConstants.instanceDescBufferAddress = uint64_t(tlas.instanceDescsBufferAddress);
+        pushConstants.numInstances = tlas.numInstances;
+        pushConstants.indirectOpsBufferAddress = tlas.indirectOpsAddr;
+        pushConstants.indirectOpsCountAddress = tlas.indirectOpsCountAddr;
+        vkCmdPushConstants(commandBuffer, vkPipelineDesc.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstantsLayout), &pushConstants);
+        break;
+    }
+    case BvhViewerResources::MiPushConstants:
+    {
+        vkCmdPushConstants(commandBuffer, vkPipelineDesc.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MultiIndirectPushConstantsLayout), &frame.miPushConstants);
+        break;
+    }
+    default: break;
+    }
     return true;
 }
 
@@ -1932,7 +1877,6 @@ void InternalContext::PrepareDispatchTable()
     desc.getDeviceProcAddrFuncPtr = vkGetDeviceProcAddrFuncPtr;
     desc.getInstanceProcAddrFuncPtr = vkGetInstanceProcAddrFuncPtr;
     desc.setDeviceLoaderData = vkSetDeviceLoaderDataPtr;
-    desc.enableDescriptorBufferExt = m_DescriptorBufferExtOn;
     FillVkDispatchTable(desc);
     m_DispatchTableInited = true;
 }
@@ -1947,16 +1891,27 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
 
     VkPresenter& p = m_Presenter;
     static uint32_t presentFrameId = 0;
-    static uint32_t lastAppFrameId = 0;
+    static uint32_t lastAppFrameId = uint32_t(~0);
 
     {
         BvhViewerScopedLock scopedLock(lock);
 
-        const uint32_t appFrameId = m_FrameId.load() - 1; // use prev frame id. current frame may not be ready yet
-        const uint32_t bufferedFrameId = appFrameId % m_NumBufferedFrames;
-        const bool isNewAppFrame = lastAppFrameId != appFrameId;
-        lastAppFrameId = appFrameId;
+        bool isNewAppFrame = false;
+        { // pick a ready frame
+            const uint32_t appFrameId = m_FrameId.load() - 1; // use prev frame id. current frame may not be ready yet
+            const uint32_t bufferedFrameId = appFrameId % m_NumBufferedFrames;
+            FrameDesc& frameDesc = m_Frames[bufferedFrameId];
+            if(lastAppFrameId != appFrameId)
+            {
+                bool ready = true;
+                for (uint32_t i = 0; i < frameDesc.tlasOffset && i < c_MaxTlasPerFrame; ++i)
+                    ready = ready && frameDesc.renderSubmitOffset;
+                isNewAppFrame = ready;
+                lastAppFrameId = isNewAppFrame ? appFrameId : lastAppFrameId;
+            }
+        }
 
+        const uint32_t bufferedFrameId = lastAppFrameId == uint32_t(~0) ? 1 : lastAppFrameId % m_NumBufferedFrames;
         FrameDesc& frameDesc = m_Frames[bufferedFrameId];
         uint32_t tlasId = 0;
         if (frameDesc.tlasOffset)
@@ -1964,6 +1919,7 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
             const uint32_t requestedTlasId = static_cast<uint32_t>(std::max(m_Settings.tlasId, 0));
             uint32_t selectedId = requestedTlasId >= frameDesc.tlasOffset ? frameDesc.tlasOffset - 1 : requestedTlasId;
             tlasId = selectedId;
+
             if (m_Settings.tlasSortMode == int(TlasSortModes::InstanceNum))
             {
                 struct TlasShortDesc { uint32_t nativeId; TlasDesc* ptr; };
@@ -1977,7 +1933,7 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
         }
 
         TlasDesc& tlasDesc = frameDesc.tlases[tlasId];
-        const ViewerBufferDesc& readbackBuffer = GetBuffer(BvhViewerResources::ReadbackBuffer, bufferedFrameId, tlasId);
+        const ViewerBuffer& readbackBuffer = GetBuffer(BvhViewerResources::ReadbackBuffer, bufferedFrameId, tlasId);
         if (isNewAppFrame)
         { // parse instance data
             uint32_t totalInstanceNum = 0;
@@ -2008,9 +1964,10 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
             newFrameDesc.cbUpdateDesc.settings = &m_Settings;
             newFrameDesc.cbUpdateDesc.renderWidth = *m_OutputWidth;
             newFrameDesc.cbUpdateDesc.renderHeight = *m_OutputHeight;
-            newFrameDesc.cbUpdateDesc.frameId = appFrameId + 1;
+            newFrameDesc.cbUpdateDesc.frameId = lastAppFrameId;
             newFrameDesc.cbUpdateDesc.numBufferedFrames = m_NumBufferedFrames;
             newFrameDesc.cbUpdateDesc.numBlasDescs = m_BlasTracker.GetBlasNumber();
+            newFrameDesc.cbUpdateDesc.blasMapCapacity = Get(HashMaps::Blas).capacity;
 
             newFrameDesc.blasTracker = &m_BlasTracker;
             newFrameDesc.feedbackData = readbackPtr;
@@ -2033,7 +1990,7 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
             renderFences.clear();
 
             renderFences.push_back(p.fences[syncId]);
-            for (uint32_t i = 0; i < frameDesc.commandBufferOffset; ++i)
+            for (uint32_t i = 0; i < frameDesc.renderSubmitOffset; ++i)
                 renderFences.push_back(frameDesc.renderFences[i]);
 
             vkWaitForFences(vkDevice, uint32_t(renderFences.size()), renderFences.data(), VK_TRUE, UINT64_MAX);
@@ -2046,7 +2003,7 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
                 return;
             }
             vkResetFences(vkDevice, 1, renderFences.data()); // reset only the present fence
-            frameDesc.commandBufferOffset = 0; // mark as consumed
+            frameDesc.renderSubmitOffset = 0; // mark as consumed
         }
 
         VkCommandBuffer commandBuffer = p.commandBuffers[syncId].buffer;
@@ -2062,7 +2019,7 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
         if (m_Settings.allowLastKnownBvhRender && !isNewAppFrame)
         {
             { // update constant buffer
-                const ViewerBufferDesc& buffer = GetBuffer(BvhViewerResources::ConstantBuffer, bufferedFrameId, tlasId);
+                const ViewerBuffer& buffer = GetBuffer(BvhViewerResources::ConstantBuffer, bufferedFrameId, tlasId);
                 void* mappedMemory = nullptr;
                 vkMapMemory(vkDevice, buffer.memory, buffer.offsetInMemory, buffer.totalSize, 0, &mappedMemory);
                 const ConstantBufferLayout& constants = m_ConstantBufferHelper.GetConstantBuffer();
@@ -2071,13 +2028,9 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
             }
             {
                 const uint32_t linearTlasId = bufferedFrameId * c_MaxTlasPerFrame + tlasId;
-                ViewerImageDesc& image = m_ObjectPool.images[linearTlasId];
-                if (image.width != *m_OutputWidth || image.height != *m_OutputHeight)
-                    ResizeRenderImage(image, commandBuffer);
-
+                ResizeRenderImage(m_ObjectPool.images[linearTlasId], commandBuffer);
                 CopyFeedbackBuffer(commandBuffer, bufferedFrameId, tlasId);
-
-                if(PreparePipeline(commandBuffer, uint32_t(Pipelines::BvhVisualization), bufferedFrameId, tlasId))
+                if(PreparePipeline(commandBuffer, Pipelines::BvhVisualization, bufferedFrameId, tlasId))
                 { // tlas rendering
                     uint32_t x = DivideRoundUp(*m_OutputWidth, BVH_VIZ_SHDR_X);
                     uint32_t y = DivideRoundUp(*m_OutputHeight, BVH_VIZ_SHDR_Y);
@@ -2090,10 +2043,10 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
         VkImage backBufferImage = p.swapChainImages[backBufferId];
         { // copy tlas render texture to backbuffer
             const uint32_t renderTlasLinearId = bufferedFrameId * c_MaxTlasPerFrame + tlasId;
-            ViewerImageDesc tlasImage = m_ObjectPool.images[renderTlasLinearId];
+            ViewerImage tlasImage = m_ObjectPool.images[renderTlasLinearId];
             if (tlasImage.image && tlasDesc.numInstances)
             {
-                BeforeTlasCopyImageBarriers(commandBuffer, tlasImage.image, backBufferImage);
+                BeforeTlasCopyImageBarriers(commandBuffer, tlasImage.image, backBufferImage, p.imageStates[backBufferId]);
                 {
                     VkImageCopy copyRegion = {};
                     copyRegion.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2101,15 +2054,16 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
                     copyRegion.extent = {static_cast<uint32_t>(std::min(tlasImage.width, p.swapChainWidth)), static_cast<uint32_t>(std::min(tlasImage.height, p.swapChainHeight)),  1};
                     vkCmdCopyImage(commandBuffer, tlasImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, backBufferImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
                 }
-                AfterTlasCopyImageBarriers(commandBuffer, tlasImage.image, backBufferImage);
+                AfterTlasCopyImageBarriers(commandBuffer, tlasImage.image, backBufferImage, p.imageStates[backBufferId]);
             }
             else
             {
-                VkImageMemoryBarrier swapChainImageBarrier = FillImageBarrier(backBufferImage,
-                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                    0, nullptr, 0, nullptr, 1, &swapChainImageBarrier);
+                ImageState afterState = {};
+                afterState.access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+                afterState.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                VkImageMemoryBarrier swapChainImageBarrier = FillImageBarrier(backBufferImage, p.imageStates[backBufferId].access, p.imageStates[backBufferId].layout, afterState.access, afterState.layout);
+                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &swapChainImageBarrier);
+                p.imageStates[backBufferId] = afterState;
             }
         }
         { // render overlay
@@ -2127,6 +2081,8 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
                 ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer, nullptr);
             }
             vkCmdEndRenderPass(commandBuffer);
+            p.imageStates[backBufferId].access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            p.imageStates[backBufferId].layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         }
 
         {
@@ -2171,8 +2127,8 @@ void InternalContext::RenderPresenter(void* window, std::atomic_flag& lock)
 
 void InternalContext::CopyFeedbackBuffer(VkCommandBuffer commandBuffer, uint32_t bufferedFrameId, uint32_t tlasId)
 {
-    ViewerBufferDesc& readbackBuffer = GetBuffer(BvhViewerResources::ReadbackBuffer, bufferedFrameId, tlasId);
-    ViewerBufferDesc& feedbackBuffer = GetBuffer(BvhViewerResources::FeedbackBuffer, bufferedFrameId, tlasId);
+    ViewerBuffer& readbackBuffer = GetBuffer(BvhViewerResources::ReadbackBuffer, bufferedFrameId, tlasId);
+    ViewerBuffer& feedbackBuffer = GetBuffer(BvhViewerResources::FeedbackBuffer, bufferedFrameId, tlasId);
     VkBufferMemoryBarrier beforeCopyBarrier = FillBufferBarrier(feedbackBuffer, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     VkBufferMemoryBarrier afterCopyBarrier = FillBufferBarrier(feedbackBuffer, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -2183,6 +2139,12 @@ void InternalContext::CopyFeedbackBuffer(VkCommandBuffer commandBuffer, uint32_t
     copyRegion.srcOffset = 0;
     vkCmdCopyBuffer(commandBuffer, feedbackBuffer.buffer, readbackBuffer.buffer, 1, &copyRegion);
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &afterCopyBarrier, 0, nullptr);
+}
+
+GpuHashMap& InternalContext::Get(HashMaps map)
+{
+    const uint32_t id = uint32_t(map);
+    return m_ObjectPool.hashMaps[id];
 }
 
 void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t bufferedFrameId, uint32_t tlasId)
@@ -2198,7 +2160,7 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
         }
 
         { // update constant buffer
-            const ViewerBufferDesc& buffer = GetBuffer(BvhViewerResources::ConstantBuffer, bufferedFrameId, tlasId);
+            const ViewerBuffer& buffer = GetBuffer(BvhViewerResources::ConstantBuffer, bufferedFrameId, tlasId);
             void* mappedMemory = nullptr;
             vkMapMemory(vkDevice, buffer.memory, buffer.offsetInMemory, buffer.totalSize, 0, &mappedMemory);
             const ConstantBufferLayout& constants = m_ConstantBufferHelper.GetConstantBuffer();
@@ -2208,7 +2170,7 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
         const uint64_t uploadSize = m_BlasTracker.PrepareData();
         if (uploadSize)
         { // upload tracking data
-            ViewerBufferDesc& uploadBuffer = GetBuffer(BvhViewerResources::UploadBuffer, bufferedFrameId, tlasId);
+            ViewerBuffer& uploadBuffer = GetBuffer(BvhViewerResources::UploadBuffer, bufferedFrameId, tlasId);
             GrowDynamicBuffer(uploadBuffer, uploadSize);
 
             void* mappedUploadBuffer = nullptr;
@@ -2220,9 +2182,9 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
             vkUnmapMemory(vkDevice, uploadBuffer.memory);
 
             m_GpuUploadBufferedId = (m_GpuUploadBufferedId + 1) % c_GpuUploadBuffering;
-            ViewerBufferDesc& blasDescs = GetBuffer(BvhViewerResources::BlasDescs, bufferedFrameId, tlasId);
-            ViewerBufferDesc& blasHashes = GetBuffer(BvhViewerResources::BlasHashes, bufferedFrameId, tlasId);
-            ViewerBufferDesc& geometryDescs = GetBuffer(BvhViewerResources::GeometryDescs, bufferedFrameId, tlasId);
+            ViewerBuffer& blasDescs = GetBuffer(BvhViewerResources::BlasDescs, bufferedFrameId, tlasId);
+            ViewerBuffer& blasHashes = GetBuffer(BvhViewerResources::BlasHashes, bufferedFrameId, tlasId);
+            ViewerBuffer& geometryDescs = GetBuffer(BvhViewerResources::GeometryDescs, bufferedFrameId, tlasId);
 
             VkBufferMemoryBarrier beforeCopyBarriers[ ] =
             {
@@ -2237,7 +2199,7 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
                 FillBufferBarrier(geometryDescs, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT),
             };
 
-            auto bufferCopy = [&](VkBuffer src, ViewerBufferDesc& dst, BlasTracker::BufferRange range)
+            auto bufferCopy = [&](VkBuffer src, ViewerBuffer& dst, BlasTracker::BufferRange range)
                 {
                     GrowDynamicBuffer(dst, range.size);
                     VkBufferCopy copy = {};
@@ -2260,14 +2222,14 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
     }
     { // ajust sizes
         const uint32_t linearTlasId = bufferedFrameId * c_MaxTlasPerFrame + tlasId;
-        ViewerImageDesc& image = m_ObjectPool.images[linearTlasId];
+        ViewerImage& image = m_ObjectPool.images[linearTlasId];
         if (image.width != *m_OutputWidth || image.height != *m_OutputHeight)
             ResizeRenderImage(image, commandBuffer);
         GrowDynamicBuffer(GetBuffer(BvhViewerResources::InstanceDescInternal, bufferedFrameId, tlasId), uint64_t(tlas.numInstances * sizeof(TlasInstanceDesc)));
     }
     if (tlas.instanceDescsBufferAddress)
     { // instance copy
-        if (!PreparePipeline(commandBuffer, uint32_t(Pipelines::InstanceCopy), bufferedFrameId, tlasId))
+        if (!PreparePipeline(commandBuffer, Pipelines::InstanceCopy, bufferedFrameId, tlasId))
             return;
 
         VkBufferMemoryBarrier preDispatchBarrier = FillBufferBarrier(
@@ -2290,7 +2252,7 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
 
         const uint64_t instanceDataSize = uint64_t(tlas.numInstances) * sizeof(TlasInstanceDesc);
         VkBuffer internalDescBuffer = GetBuffer(BvhViewerResources::InstanceDescInternal, bufferedFrameId, tlasId).buffer;
-        ViewerBufferDesc readbackBuffer = GetBuffer(BvhViewerResources::ReadbackBuffer, bufferedFrameId, tlasId);
+        ViewerBuffer readbackBuffer = GetBuffer(BvhViewerResources::ReadbackBuffer, bufferedFrameId, tlasId);
         if (tlas.numInstances > 0 && frame.readbackOffset + instanceDataSize < readbackBuffer.totalSize)
         { // readback instance descs
             VkBufferCopy copyRegion = {};
@@ -2302,9 +2264,9 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
             frame.readbackOffset += copyRegion.size;
         }
     }
-    else if(tlas.indirectOpsAddr && tlas.indirectOpsCountAddr && m_DescriptorBufferExtOn)
+    else if(tlas.indirectOpsAddr && tlas.indirectOpsCountAddr)
     {
-        if(!PreparePipeline(commandBuffer, uint32_t(Pipelines::IndirectOpsParser), bufferedFrameId, tlasId))
+        if(!PreparePipeline(commandBuffer, Pipelines::IndirectOpsParser, bufferedFrameId, tlasId))
             return;
 
         VkBufferMemoryBarrier preDispatchBarrier = FillBufferBarrier(
@@ -2323,11 +2285,11 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &postDispatchBarrier, 0, nullptr);
     }
     { // tlas rendering
-        if(!PreparePipeline(commandBuffer, uint32_t(Pipelines::BvhVisualization), bufferedFrameId, tlasId))
+        if(!PreparePipeline(commandBuffer, Pipelines::BvhVisualization, bufferedFrameId, tlasId))
             return;
 
-        uint32_t x = DivideRoundUp(*m_OutputWidth, BVH_VIZ_SHDR_X);
-        uint32_t y = DivideRoundUp(*m_OutputHeight, BVH_VIZ_SHDR_Y);
+        const uint32_t x = DivideRoundUp(*m_OutputWidth, BVH_VIZ_SHDR_X);
+        const uint32_t y = DivideRoundUp(*m_OutputHeight, BVH_VIZ_SHDR_Y);
         vkCmdDispatch(commandBuffer, x, y, 1);
     }
 }
@@ -2335,7 +2297,7 @@ void InternalContext::RenderTlas(VkCommandBuffer commandBuffer, uint32_t buffere
 void InternalContext::RenderTlasDeferred(VkFence& frameFence, VkCommandBuffer& commandBuffer, ViewerQueueType queueType, uint32_t bufferedFrameId, uint32_t tlasId)
 {
     FrameDesc& frame = m_Frames[bufferedFrameId];
-    const uint32_t linearId = bufferedFrameId * c_MaxTlasPerFrame + frame.commandBufferOffset;
+    const uint32_t linearId = bufferedFrameId * c_MaxTlasPerFrame + frame.renderSubmitOffset;
 
     if (frameFence == nullptr)
     { // user doesn't provide a fence => use internal
@@ -2353,10 +2315,134 @@ void InternalContext::RenderTlasDeferred(VkFence& frameFence, VkCommandBuffer& c
         commandBufferBeginInfo.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(internalBuffer.buffer, &commandBufferBeginInfo);
         commandBuffer = internalBuffer.buffer;
-        ++frame.commandBufferOffset;
     }
 
     RenderTlas(commandBuffer, bufferedFrameId, tlasId);
+}
+
+MultiIndirectPushConstantsLayout InternalContext::GetMiPushConstants(const VkClusterAccelerationStructureCommandsInfoNV& desc, const uint32_t frameId)
+{
+    MultiIndirectPushConstantsLayout result = {};
+
+    if (m_EnableMultiIndirect == false)
+        return result;
+
+    const bool isCountPtrToPtr = (desc.addressResolutionFlags & VK_CLUSTER_ACCELERATION_STRUCTURE_ADDRESS_RESOLUTION_INDIRECTED_SRC_INFOS_COUNT_BIT_NV) != 0;
+    const bool isArgsPtrToPtr = (desc.addressResolutionFlags & VK_CLUSTER_ACCELERATION_STRUCTURE_ADDRESS_RESOLUTION_INDIRECTED_SRC_INFOS_ARRAY_BIT_NV) != 0;
+    const bool isDstPtrToPtr = (desc.addressResolutionFlags & VK_CLUSTER_ACCELERATION_STRUCTURE_ADDRESS_RESOLUTION_INDIRECTED_DST_ADDRESS_ARRAY_BIT_NV) != 0;
+
+    const VkClusterAccelerationStructureInputInfoNV& input = desc.input;
+    MultiIndirectPushConstantsLayout& pushConstants = result;
+    {
+        pushConstants.packedBools = _PackIndirectionBools(isCountPtrToPtr, isArgsPtrToPtr, isDstPtrToPtr);
+        pushConstants.originalCountBufferAddr = desc.srcInfosCount;
+        pushConstants.originalInputBufferAddr = desc.srcInfosArray.deviceAddress;
+        pushConstants.inputBufferStride = uint16_t(desc.srcInfosArray.stride);
+        pushConstants.originalDestinationBufferAddr = desc.dstAddressesArray.deviceAddress;
+        pushConstants.destinationBufferStride = uint16_t(desc.dstAddressesArray.stride);
+        pushConstants.maxArgCount = input.maxAccelerationStructureCount;
+        pushConstants.templateMapCapacity = Get(HashMaps::Tempate).capacity;
+        pushConstants.clasMapCapacity = Get(HashMaps::Clas).capacity;
+        pushConstants.blasMapCapacity = Get(HashMaps::Blas).capacity;
+        pushConstants.frameId = frameId;
+        pushConstants.maxClasPerBlas = 0;
+        pushConstants.internalCountBufferAddr = 0;
+        pushConstants.opType = uint16_t(input.opType);
+
+        if (input.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV)
+            pushConstants.maxClasPerBlas = desc.input.opInput.pClustersBottomLevel->maxClusterCountPerAccelerationStructure;
+
+        if ((input.flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) != 0)
+            pushConstants.buildFlags = AS_BUILD_FLAG_PREFER_FAST_TRACE;
+
+        if ((input.flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) != 0)
+            pushConstants.buildFlags = AS_BUILD_FLAG_PREFER_FAST_BUILD;
+    }
+
+    if (input.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_MOVE_OBJECTS_NV)
+    {
+        switch (input.opInput.pMoveObjects->type)
+        {
+        case VK_CLUSTER_ACCELERATION_STRUCTURE_TYPE_CLUSTERS_BOTTOM_LEVEL_NV:
+            pushConstants.templateMapCapacity = 0;
+            pushConstants.clasMapCapacity = 0;
+            break;
+        case VK_CLUSTER_ACCELERATION_STRUCTURE_TYPE_TRIANGLE_CLUSTER_NV:
+            pushConstants.templateMapCapacity = 0;
+            pushConstants.blasMapCapacity = 0;
+            break;
+        case VK_CLUSTER_ACCELERATION_STRUCTURE_TYPE_TRIANGLE_CLUSTER_TEMPLATE_NV:
+            pushConstants.clasMapCapacity = 0;
+            pushConstants.blasMapCapacity = 0;
+            break;
+        default: break;
+        }
+    }
+
+    if (input.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV)
+        pushConstants.templateMapCapacity = 0;
+
+    if (input.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_TEMPLATE_NV)
+        pushConstants.clasMapCapacity = 0;
+
+    return result;
+}
+
+bool InternalContext::ProcessClusterOperation(VkCommandBuffer commandBuffer, const VkClusterAccelerationStructureCommandsInfoNV& info)
+{
+    const VkClusterAccelerationStructureInputInfoNV& inputs = info.input;
+
+    if (inputs.opMode & VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_COMPUTE_SIZES_NV)
+        return false;
+
+    if (info.srcInfosArray.deviceAddress == 0 || info.srcInfosArray.size == 0)
+        return false;
+
+    if (info.dstAddressesArray.deviceAddress == 0 || info.dstAddressesArray.size == 0)
+        return false;
+
+    if (inputs.maxAccelerationStructureCount == 0)
+        return false;
+
+    const bool isClusterCopy = inputs.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_MOVE_OBJECTS_NV;
+    const bool isClasFromTriangles = inputs.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV;
+    const bool isTemplatesFromTriangles = inputs.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_TEMPLATE_NV;
+    const bool isInstantiateTemplates = inputs.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_INSTANTIATE_TRIANGLE_CLUSTER_NV;
+    const bool isBlasFromClas = inputs.opType == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+
+    bool result = isClasFromTriangles || isTemplatesFromTriangles || isInstantiateTemplates || isBlasFromClas || isClusterCopy;
+    if (!result) return result;
+
+    const uint32_t bufferedFrameId = GetBufferedFrameId();
+    FrameDesc& frame = m_Frames[bufferedFrameId];
+    frame.miPushConstants = GetMiPushConstants(info, GetFrameId());
+
+    if (inputs.opMode == VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV)
+        GlobalBarrier(commandBuffer);
+
+    uint32_t totalThreadCount = info.input.maxAccelerationStructureCount;
+    if(isBlasFromClas)
+    {
+        const uint32_t ctaSize = CLAS_PARSE_SHDR_X * CLAS_PARSE_SHDR_Y;
+        const uint32_t clasPerBlas = info.input.opInput.pClustersBottomLevel->maxClusterCountPerAccelerationStructure;
+        const uint32_t threadsPerEntry = Align(clasPerBlas, ctaSize);
+        totalThreadCount *= threadsPerEntry;
+
+        if(!PreparePipeline(commandBuffer, Pipelines::MiPrepass, bufferedFrameId, 0))
+            return true; // if PreparePipeline fails it doesn't mean compute state is not dirty now
+
+        vkCmdDispatch(commandBuffer, DivideRoundUp(info.input.maxAccelerationStructureCount, CLAS_PARSE_SHDR_X), 1, 1);
+        GlobalBarrier(commandBuffer);
+    }
+
+    if(!PreparePipeline(commandBuffer, Pipelines::MiParser, bufferedFrameId, 0))
+        return true;
+
+    const uint32_t x = DivideRoundUp(totalThreadCount, CLAS_PARSE_SHDR_X);
+    vkCmdDispatch(commandBuffer, x, 1, 1);
+    GlobalBarrier(commandBuffer);
+
+    return true;
 }
 
 uint32_t NvBvhViewerVK::PresentThread(void* parameter)
@@ -2406,12 +2492,13 @@ NvBvhViewerVK::QueueSubmitResult NvBvhViewerVK::OnQueueSubmit(QueueSubmitDesc& d
     const uint32_t bufferedFrameId = ctx.GetBufferedFrameId();
     FrameDesc& frame = ctx.m_Frames[bufferedFrameId];
 
-    if (frame.commandBufferOffset >= c_MaxTlasPerFrame)
+    if (frame.renderSubmitOffset >= c_MaxTlasPerFrame)
         return submitResult;
 
-    VkFence& frameFence = frame.renderFences[frame.commandBufferOffset];
+    VkFence& frameFence = frame.renderFences[frame.renderSubmitOffset];
     frameFence = optInQueueSubmitSignalFence;
     VkCommandBuffer renderCommandBuffer = optInWriteToCommandBuffer;
+    bool renderSubmitted = false;
 
     for (uint32_t inCommandBufferId = 0; inCommandBufferId < desc.inCommandBufferNum; ++inCommandBufferId)
     {
@@ -2428,13 +2515,15 @@ NvBvhViewerVK::QueueSubmitResult NvBvhViewerVK::OnQueueSubmit(QueueSubmitDesc& d
             }
             else if(frameFence == nullptr)
             {
-                const uint32_t linearId = bufferedFrameId * c_MaxTlasPerFrame + frame.commandBufferOffset++;
+                const uint32_t linearId = bufferedFrameId * c_MaxTlasPerFrame + frame.renderSubmitOffset;
                 frameFence = ctx.m_ObjectPool.fences[linearId];
                 vkResetFences(ctx.vkDevice, 1, &frameFence);
             }
             submitResult.outQueueSubmitSignalFence = optInQueueSubmitSignalFence == nullptr ? frameFence : nullptr;
+            renderSubmitted = true;
         }
     }
+    frame.renderSubmitOffset += renderSubmitted ? 1 : 0;
 
     if (submitResult.outAppendCommandBuffer != VK_NULL_HANDLE)
         vkEndCommandBuffer(submitResult.outAppendCommandBuffer);
@@ -2500,7 +2589,12 @@ bool NvBvhViewerVK::OnBuildAccelerationStructures(VkCommandBuffer commandBuffer,
             const VkAccelerationStructureGeometryKHR& geometry = info.pGeometries ? *info.pGeometries : *info.ppGeometries[0];
             const VkAccelerationStructureGeometryInstancesDataKHR& instances = geometry.geometry.instances;
             tlasDesc.updateCommandBuffer = commandBuffer;
-            tlasDesc.accelerationStructure = info.dstAccelerationStructure;
+            
+            VkAccelerationStructureDeviceAddressInfoKHR addrInfo = {};
+            addrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+            addrInfo.accelerationStructure = info.dstAccelerationStructure;
+            tlasDesc.tlasAddress = vkGetAccelerationStructureDeviceAddressKHR(ctx.vkDevice, &addrInfo);
+
             tlasDesc.instanceDescsBufferAddress = instances.data.deviceAddress; // TODO: should support array of pointers here or should not?
             tlasDesc.flags = info.flags;
 
@@ -2587,15 +2681,27 @@ bool NvBvhViewerVK::OnBuildAccelerationStructures(VkCommandBuffer commandBuffer,
     return false;
 }
 
+bool NvBvhViewerVK::OnBuildClusterAccelerationStructureIndirectNV(VkCommandBuffer commandBuffer, const VkClusterAccelerationStructureCommandsInfoNV* pCommandInfos)
+{
+    if (IsActive() == false || pCommandInfos == nullptr)
+        return false;
+
+    InternalContext& ctx = *m_Context;
+    if(ctx.m_Inline == false || ctx.m_EnableMultiIndirect == false)
+        return false;
+
+    BvhViewerScopedLock scopedLock(m_Lock);
+    ctx.PrepareDispatchTable();
+
+    return ctx.ProcessClusterOperation(commandBuffer, *pCommandInfos);
+}
+
 bool NvBvhViewerVK::OnBuildPartitionedAccelerationStructuresNV(VkCommandBuffer commandBuffer, const VkBuildPartitionedAccelerationStructureInfoNV* pBuildInfo)
 {
     if (IsInitialized() == false)
         return false;
 
     InternalContext& ctx = *m_Context;
-    if(ctx.m_DescriptorBufferExtOn == false)
-        return false;
-
     BvhViewerScopedLock scopedLock(m_Lock);
 
     ctx.PrepareDispatchTable();
@@ -2606,11 +2712,6 @@ bool NvBvhViewerVK::OnBuildPartitionedAccelerationStructuresNV(VkCommandBuffer c
 
     if (frame.tlasOffset < c_MaxTlasPerFrame)
     {
-        VkMemoryBarrier memoryBarrier = {};
-        memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        memoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        memoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-
         const uint32_t tlasId = frame.tlasOffset++;
         TlasDesc& tlasDesc = frame.tlases[tlasId];
 
@@ -2624,15 +2725,15 @@ bool NvBvhViewerVK::OnBuildPartitionedAccelerationStructuresNV(VkCommandBuffer c
 
         tlasDesc.indirectOpsAddr = info.srcInfos;
         tlasDesc.indirectOpsCountAddr = info.srcInfosCount;
-        tlasDesc.ptlasAddr= info.dstAccelerationStructureData;
+        tlasDesc.tlasAddress = info.dstAccelerationStructureData;
 
         if(tlasDesc.numInstances > 0)
-            vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+            GlobalBarrier(commandBuffer);
 
         if (IsActive() && ctx.m_Inline && tlasDesc.numInstances > 0)
         {
             ctx.RenderTlas(commandBuffer, bufferedFrameId, tlasId);
-            vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+            GlobalBarrier(commandBuffer);
             return true;
         }
     }
@@ -2695,7 +2796,7 @@ bool NvBvhViewerVK::Launch()
 
     if (m_Initialized == false)
     {
-        LogMessage(MessageType::Info, "NvBvhViewerVK::Create: viewer is not initialized");
+        LogInfo("NvBvhViewerVK::Create: viewer is not initialized");
         return false;
     }
 
@@ -2725,7 +2826,7 @@ bool NvBvhViewerVK::Deinitialize()
 {
     if (m_BackendInitialized == true)
     {
-        LogMessage(MessageType::Error, "NvBvhViewerVK::Deinitialize: Viewer has to be destroyed before deinitialization");
+        LogError("NvBvhViewerVK::Deinitialize: Viewer has to be destroyed before deinitialization");
         return false;
     }
 
@@ -2754,19 +2855,19 @@ bool NvBvhViewerVK::Initialize(const NvBvhViewerVK::InitDesc& initDesc)
 
     if (!initDesc.vkDevice || !initDesc.vkInstance || !initDesc.vkPhysicalDevice || !initDesc.vkViewerGraphicsQueue)
     {
-        LogMessage(MessageType::Error, "NvBvhViewerVK::Initialize: Null VK objects provided by the caller");
+        LogError("NvBvhViewerVK::Initialize: Null VK objects provided by the caller");
         return false;
     }
 
     if (initDesc.outputWidth == 0 || initDesc.outputHeight == 0)
     {
-        LogMessage(MessageType::Error, "NvBvhViewerVK::Initialize: windows dimensions can't be zero");
+        LogError("NvBvhViewerVK::Initialize: windows dimensions can't be zero");
         return false;
     }
 
     if (!initDesc.vkGetDeviceProcAddrFuncPtr || !initDesc.vkGetInstanceProcAddrFuncPtr)
     {
-        LogMessage(MessageType::Error, "NvBvhViewerVK::Initialize: vkGetInstanceProcAddrFuncPtr and vkGetDeviceProcAddrFuncPtr can't be null");
+        LogError("NvBvhViewerVK::Initialize: vkGetInstanceProcAddrFuncPtr and vkGetDeviceProcAddrFuncPtr can't be null");
         return false;
     }
 
@@ -2792,8 +2893,8 @@ bool NvBvhViewerVK::Initialize(const NvBvhViewerVK::InitDesc& initDesc)
     ctx.m_OutputHeight = &m_OutputHeight;
     ctx.m_EnableLss = initDesc.enableLss;
     ctx.m_Inline = initDesc.enableInlineRendering;
-    ctx.m_DescriptorBufferExtOn = initDesc.enableDescriptorBuffers;
     ctx.m_EnablePositionFetch = initDesc.enablePositionFetch;
+    ctx.m_EnableMultiIndirect = initDesc.enableClusterRtas;
     ctx.m_Frames.resize(ctx.m_NumBufferedFrames, FrameDesc());
 
     m_Initialized = true;

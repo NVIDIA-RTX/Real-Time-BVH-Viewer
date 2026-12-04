@@ -65,7 +65,7 @@ int4    asint( float4 x )   { return floatBitsToInt( x ); }
 #define sRegShift( slot ) slot + 30
 
 #define TLAS_BINDING( name, slot )\
-layout( set = 0, binding = tRegShift( slot ) ) uniform accelerationStructureEXT name;
+layout( set = 0, binding = tRegShift( slot ), std430 ) restrict readonly buffer name##_buffer { uint64_t name; };
 //..................................................................................
 
 #define TYPED_BUFFER_BINDING( format, name, slot )\
@@ -79,7 +79,7 @@ layout( set = 0, binding = tRegShift( slot ), std430 ) buffer name##_buffer\
 //..................................................................................
 
 #define STORAGE_TEXTURE_BINDING( format, name, slot )\
-layout( set = 0, binding = uRegShift( slot ), rgba16f ) uniform image2D name;
+layout( set = 0, binding = uRegShift( slot ), rgba8 ) uniform image2D name;
 //..................................................................................
 
 #define STORAGE_STRUCTURED_BUFFER_BINDING( format, name, slot )\
@@ -97,12 +97,12 @@ layout( push_constant ) uniform name##_pc\
 //..................................................................................
 
 #define BUFFER_REFERENCE( type, name, align )\
-layout(buffer_reference, std430, buffer_reference_align = align ) readonly buffer type##_br\
-{ type data[]; }; type##_br name;
+layout(buffer_reference, std430, buffer_reference_align = align ) readonly buffer type##_##name\
+{ type data[]; }; type##_##name name;
 //..................................................................................
 
 #define INIT_BUFFER_REFERENCE( type, name, addr )\
-name = type##_br( addr );
+name = type##_##name( addr );
 //..................................................................................
 
 ////////////////////////////////////////////////////////////////////////
@@ -160,7 +160,7 @@ struct RayDesc
 
 #define RAY_QUERY rayQueryEXT
 #define RayQueryTraceRayInline( rayQuery, tlas, rayFlags, instanceMask, rayDesc )\
-rayQueryInitializeEXT( rayQuery, tlas, rayFlags, instanceMask, rayDesc.Origin, rayDesc.TMin, rayDesc.Direction, rayDesc.TMax )
+rayQueryInitializeEXT( rayQuery, accelerationStructureEXT( tlas ), rayFlags, instanceMask, rayDesc.Origin, rayDesc.TMin, rayDesc.Direction, rayDesc.TMax )
 
 #ifdef ENABLE_RAYQUERY_IMPL
 
@@ -257,6 +257,10 @@ rayQueryInitializeEXT( rayQuery, tlas, rayFlags, instanceMask, rayDesc.Origin, r
 #define RayQueryCommittedIsLss( rayQuery )                                rayQueryIsLSSHitNV( rayQuery, true )
 #define RayQueryCommittedIsSphere( rayQuery )                             rayQueryIsSphereHitNV( rayQuery, true )
 #define RayQueryCommittedLssPositionsAndRadii( rayQuery )                 _RayQueryCommittedLssPositionsAndRadii( rayQuery )
+
+// Clusters
+#define RayQueryCandidateGetClusterIndex( rayQuery )                      rayQueryGetIntersectionClusterIdNV( rayQuery, false )
+#define RayQueryCommittedGetClusterIndex( rayQuery )                      rayQueryGetIntersectionClusterIdNV( rayQuery, true )
 
 ////////////////////////////////////////////////////////////////////////
 #define Image2dStore( image, addr, x ) imageStore( image, int2( addr ), x );

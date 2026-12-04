@@ -107,10 +107,8 @@ struct FeedbackBufferLayout
 {
     uint32_t blasHash;
     uint32_t data;
-    #if defined ( VIEWER_API_D3D12 ) || defined( HLSL )
     uint64_t clusteredBlasAddr;
     ClusteredBlasDescGPU clusteredBlas;
-    #endif // defined( HLSL )
 };
 
 ////////////////////////////////////////////////////////////////////////
@@ -160,6 +158,100 @@ struct PushConstantsLayout
 };
 
 ////////////////////////////////////////////////////////////////////////
+#define MULTI_INDIRECT_PUSH_CONSTANTS\
+    uint64_t originalCountBufferAddr;\
+    uint64_t originalInputBufferAddr;\
+    uint64_t originalDestinationBufferAddr;\
+    uint64_t internalCountBufferAddr;\
+    uint32_t clasMapCapacity;\
+    uint32_t templateMapCapacity;\
+    uint32_t blasMapCapacity;\
+    uint16_t packedBools;\
+    uint16_t buildFlags;\
+    uint16_t opType;\
+    uint32_t maxArgCount;\
+    uint32_t maxClasPerBlas;\
+    uint16_t inputBufferStride;\
+    uint16_t destinationBufferStride;\
+    uint32_t frameId;\
+
+struct MultiIndirectPushConstantsLayout
+{
+    MULTI_INDIRECT_PUSH_CONSTANTS
+};
+
+#define MULTI_INDIRECT_IS_INDIRECTED_COUNT          uint32_t( 1 << 0 )
+#define MULTI_INDIRECT_IS_INDIRECTED_INPUT          uint32_t( 1 << 1 )
+#define MULTI_INDIRECT_IS_INDIRECTED_DESTINATION    uint32_t( 1 << 2 )
+
+CPU_BRIDGE_INLINE bool _IsIndirectedCount( uint16_t packedBools )
+{ return ( packedBools & MULTI_INDIRECT_IS_INDIRECTED_COUNT ) != 0; }
+
+CPU_BRIDGE_INLINE bool _IsIndirectedInput( uint16_t packedBools )
+{ return ( packedBools & MULTI_INDIRECT_IS_INDIRECTED_INPUT ) != 0; }
+
+CPU_BRIDGE_INLINE bool _IsIndirectedDestination( uint16_t packedBools )
+{ return ( packedBools & MULTI_INDIRECT_IS_INDIRECTED_DESTINATION ) != 0; }
+
+CPU_BRIDGE_INLINE uint16_t _PackIndirectionBools( bool isIndirectedCount, bool isIndirectedInput, bool isIndirectedDestination )
+{
+    return uint16_t( isIndirectedCount ? MULTI_INDIRECT_IS_INDIRECTED_COUNT : 0 ) |
+           uint16_t( isIndirectedInput ? MULTI_INDIRECT_IS_INDIRECTED_INPUT : 0 ) |
+           uint16_t( isIndirectedDestination ? MULTI_INDIRECT_IS_INDIRECTED_DESTINATION : 0 );
+}
+
+#if defined( __cplusplus ) || defined( HLSL )
+struct ClasBuildDescGPU
+{
+    uint32_t triangleCount : 15;
+    uint32_t vertexCount : 15;
+    uint32_t hasOmm : 1;
+};
+
+#else
+
+struct ClasBuildDescGPU
+{
+    uint32_t data;
+};
+
+struct UnpackedClasBuildDescGPU
+{
+    uint32_t triangleCount;
+    uint32_t vertexCount;
+    uint32_t hasOmm;
+};
+
+CPU_BRIDGE_INLINE ClasBuildDescGPU _PackClasBuildDesc( UnpackedClasBuildDescGPU unpacked )
+{
+    ClasBuildDescGPU r;
+    r.data = unpacked.triangleCount & 0x7FFF;
+    r.data |= ( unpacked.vertexCount  & 0x7FFF ) << 15;
+    r.data |= ( unpacked.hasOmm & 0x1 ) << 31;
+    return r;
+}
+
+CPU_BRIDGE_INLINE UnpackedClasBuildDescGPU _UnpackClasBuildDesc( ClasBuildDescGPU packed )
+{
+    const uint d = packed.data;
+    UnpackedClasBuildDescGPU r;
+    r.triangleCount = ( d ) & 0x7FFF;
+    r.vertexCount = ( d >> 15 ) & 0x7FFF;
+    r.hasOmm = ( ( d >> 31 ) & 0x1 );
+    return r;
+}
+
+UnpackedClasBuildDescGPU _UnpackedClasBuildDescGPU()
+{
+    UnpackedClasBuildDescGPU r;
+    r.triangleCount = 0;
+    r.vertexCount = 0;
+    r.hasOmm = 0;
+    return r;
+}
+#endif // defined( __cplusplus ) || defined( HLSL )
+
+////////////////////////////////////////////////////////////////////////
 #if defined( VIEWER_API_D3D12 ) || defined( HLSL )
 struct IndirectOpsParserArgs
 {
@@ -184,55 +276,6 @@ struct PtlasIndirectPushConstantsLayout
 };
 
 ////////////////////////////////////////////////////////////////////////
-struct ClasBuildDescGPU
-{
-    uint32_t triangleCount : 15;
-    uint32_t vertexCount : 15;
-    uint32_t hasOmm : 1;
-};
-
-#define MULTI_INDIRECT_COPY_OUT_OP_SIZE             ( 4 * 1024 * 1024 )
-#define MULTI_INDIRECT_IS_INDIRECTED_COUNT          uint32_t( 1 << 0 )
-#define MULTI_INDIRECT_IS_INDIRECTED_INPUT          uint32_t( 1 << 1 )
-#define MULTI_INDIRECT_IS_INDIRECTED_DESTINATION    uint32_t( 1 << 2 )
-
-CPU_BRIDGE_INLINE bool _IsIndirectedCount( uint16_t packedBools )
-{ return ( packedBools & MULTI_INDIRECT_IS_INDIRECTED_COUNT ) != 0; }
-
-CPU_BRIDGE_INLINE bool _IsIndirectedInput( uint16_t packedBools )
-{ return ( packedBools & MULTI_INDIRECT_IS_INDIRECTED_INPUT ) != 0; }
-
-CPU_BRIDGE_INLINE bool _IsIndirectedDestination( uint16_t packedBools )
-{ return ( packedBools & MULTI_INDIRECT_IS_INDIRECTED_DESTINATION ) != 0; }
-
-CPU_BRIDGE_INLINE uint16_t _PackIndirectionBools( bool isIndirectedCount, bool isIndirectedInput, bool isIndirectedDestination )
-{
-    return uint16_t( isIndirectedCount ? MULTI_INDIRECT_IS_INDIRECTED_COUNT : 0 ) |
-           uint16_t( isIndirectedInput ? MULTI_INDIRECT_IS_INDIRECTED_INPUT : 0 ) |
-           uint16_t( isIndirectedDestination ? MULTI_INDIRECT_IS_INDIRECTED_DESTINATION : 0 );
-}
-
-#define MULTI_INDIRECT_PUSH_CONSTANTS\
-    uint64_t originalCountBufferAddr;\
-    uint64_t originalInputBufferAddr;\
-    uint64_t originalDestinationBufferAddr;\
-    uint64_t internalCountBufferAddr;\
-    uint32_t clasMapCapacity;\
-    uint32_t templateMapCapacity;\
-    uint32_t blasMapCapacity;\
-    uint16_t packedBools;\
-    uint16_t buildFlags;\
-    uint32_t maxArgCount;\
-    uint32_t maxClasPerBlas;\
-    uint16_t inputBufferStride;\
-    uint16_t destinationBufferStride;\
-    uint32_t frameId;\
-
-struct MultiIndirectPushConstantsLayout
-{
-    MULTI_INDIRECT_PUSH_CONSTANTS
-};
-
 #define MULTI_INDIRECT_BLAS_BUILD_PARSING_CONSTANTS\
     uint64_t dstBlasAddr;\
     uint32_t clasCount;\
@@ -311,7 +354,6 @@ ViewerBlasDescGPU ViewerBlasDescGPU_Init( uint3 a )
     return blasDesc;
 }
 
-#if defined( HLSL )
 ClusteredBlasDescGPU _ClusteredBlasDescGPU()
 {
     ClusteredBlasDescGPU r;
@@ -323,17 +365,14 @@ ClusteredBlasDescGPU _ClusteredBlasDescGPU()
     r.updateFrameId = 0;
     return r;
 }
-#endif // HLSL
 
 FeedbackBufferLayout _FeedbackBufferLayout()
 {
     FeedbackBufferLayout r;
     r.blasHash = 0;
     r.data = 0;
-    #if defined( HLSL )
     r.clusteredBlasAddr = 0;
     r.clusteredBlas = _ClusteredBlasDescGPU();
-    #endif // defined( HLSL )
     return r;
 }
 
@@ -346,7 +385,16 @@ ClasBuildDescGPU _ClasBuildDescGPU()
     r.vertexCount = uint32_t( 0 );
     return r;
 };
+#elif defined( GLSL )
+ClasBuildDescGPU _ClasBuildDescGPU()
+{
+    ClasBuildDescGPU r;
+    r.data = 0;
+    return r;
+};
+#endif
 
+#if defined( HLSL )
 MultiIndirectBlasBuildArgs _MultiIndirectBlasBuildArgs()
 {
     MultiIndirectBlasBuildArgs r;
@@ -422,6 +470,11 @@ uint2 U64toU2( uint64_t a )
 uint DivideRoundUp( uint a, uint b )
 {
     return ( a + b - 1 ) / b;
+}
+
+uint Align(uint s, uint a)
+{
+    return ((s + a - 1) / a) * a;
 }
 #endif // not __cplusplus
 

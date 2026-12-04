@@ -16,6 +16,7 @@
         #define NV_SHADER_EXTN_REGISTER_SPACE space0
         #define ENABLE_LSS
         #define ENABLE_POSITION_FETCH
+        #define ENABLE_CLUSTERS
         #include "nvHLSLExtns.h"
 
     #elif defined( AMD_GPU )
@@ -41,10 +42,14 @@
         #extension GL_EXT_ray_tracing_position_fetch : enable
         #define ENABLE_POSITION_FETCH
     #endif
+    #if defined( GLSL_ENABLE_CLUSTERS )
+        #extension GL_NV_cluster_acceleration_structure : enable
+        #define ENABLE_CLUSTERS
+    #endif
 
     #define ENABLE_RAYQUERY_IMPL
 
-    #include "Include/GLSL_bridge.h"
+    #include "Include/GLSL_Bridge.h"
 #endif // GLSL
 
 #include "MathLibSimplified.h"
@@ -63,17 +68,13 @@ STRUCTURED_BUFFER_BINDING(          TlasInstanceDesc,       gInstanceDescs, 4 );
 STORAGE_TEXTURE_BINDING(            float4,                 gOutput,        0 );
 STORAGE_STRUCTURED_BUFFER_BINDING(  FeedbackBufferLayout,   gReadback,      1 );
 
-#if defined HLSL
 STORAGE_STRUCTURED_BUFFER_BINDING(  uint,                   inBlasKey,      2 )
 STORAGE_STRUCTURED_BUFFER_BINDING(  ClusteredBlasDescGPU,   inBlasData,     3 )
-#endif
 
 CONSTANT_BUFFER_BINDING(            ConstantBufferLayout,   gConstants,     0 );
 
 ////////////////////////////////////////////////////////////////////////
-#if defined HLSL
 HASH_MAP_IMPLEMENTATION( Blas, inBlasKey, inBlasData, ClusteredBlasDescGPU, gConstants.blasMapCapacity )
-#endif
 
 ////////////////////////////////////////////////////////////////////////
 uint GetFlagFilterVisualizationMode()
@@ -212,7 +213,7 @@ void FillBlasInfo( inout HitDesc h )
         return;
     }
 
-#if defined HLSL
+#if defined( ENABLE_CLUSTERS )
     if( gConstants.blasMapCapacity == 0 )
         return;
 
@@ -225,7 +226,7 @@ void FillBlasInfo( inout HitDesc h )
     h.isClustered = true;
     h.geometryType = GEOMETRY_TYPE_CLUSTER_TRIANGLE;
     h.blasDescFound = true;
-#endif
+#endif // ENABLE_CLUSTERS
 }
 
 float3 GetPixelPosition( float3 worldPosition )
@@ -319,7 +320,7 @@ void HitDesc_ProcessHit( inout HitDesc h, RAY_QUERY rayQuery )
     h.instanceId =                          RayQueryCommittedInstanceID( rayQuery );
     h.barycentrics =                        RayQueryCommittedTriangleBarycentrics( rayQuery ).xy;
 
-    #if defined( NV_GPU ) && defined( HLSL )
+    #if defined( ENABLE_CLUSTERS )
         h.clusterId =                       RayQueryCommittedGetClusterIndex( rayQuery );
     #endif
 
@@ -444,14 +445,14 @@ void UpdateReadback( uint2 threadId, HitDesc hitDesc, RayDesc rayDesc, float max
     instanceData |= ( ( hitDesc.instanceDesc.Flags8InstanceContributionToHitGroupIndex24 >> 24 ) & 0x000000FF );
     readBack.data = readBack.data | instanceData;
  
-#if defined( HLSL )
+#if defined( ENABLE_CLUSTERS )
     if( hitDesc.isClustered )
     {
         ClusteredBlasDescGPU blasDesc = _ClusteredBlasDescGPU();
         readBack.clusteredBlasAddr = hitDesc.instanceDesc.virtualGpuAddress;
         BlasFind( U64toU2( hitDesc.instanceDesc.virtualGpuAddress ), readBack.clusteredBlas );
     }
-#endif // HLSL
+#endif // ENABLE_CLUSTERS
 
     gReadback[ 0 ] = readBack;
     return;
@@ -488,11 +489,11 @@ bool CheckGeometryMask( HitDesc hitDesc )
 
 float3 ColorByUpdateState( HitDesc hitDesc )
 {
-    const float3 unknownColor = float3( 0.3, 0.3, 0.3 );        // grey
-    const float3 staticColor = float3( 0.2, 0.5, 0.2 );         // green
-    const float3 rebuildColor = float3(0.9, 0.0, 0.0);          // red
-    const float3 refitColor = float3( 0.9, 0.5, 0.0 );          // orange
-    const float3 allowUpdateColor = float3( 0.75, 0.75, 0.0 );  // yellow
+    const float3 unknownColor       = float3( 0.30, 0.30, 0.30 ); // grey
+    const float3 staticColor        = float3( 0.20, 0.50, 0.20 ); // green
+    const float3 rebuildColor       = float3( 0.90, 0.00, 0.00 ); // red
+    const float3 refitColor         = float3( 0.90, 0.50, 0.00 ); // orange
+    const float3 allowUpdateColor   = float3( 0.75, 0.75, 0.00 ); // yellow
 
     if( hitDesc.blasDescFound == false )
         return unknownColor;
@@ -542,7 +543,7 @@ uint GetTimestamp()
         }
         #elif defined( AMD_GPU )
         {
-            return (uint)(AmdExtD3DShaderIntrinsics_ShaderClock() & 0xFFFFFFFF);
+            return ( uint )( AmdExtD3DShaderIntrinsics_ShaderClock() & 0xFFFFFFFF );
         }
         #endif
     #elif defined( GLSL )
@@ -563,16 +564,16 @@ uint TimestampDiff( uint startTimestamp, uint endTimestamp )
 float3 GetTemperatureColor( float t )
 { // from https://developer.nvidia.com/blog/profiling-dxr-shaders-with-timer-instrumentation/
     const float3 c[ 10 ] = {
-        float3(   0.0f / 255.0f,   2.0f / 255.0f,  91.0f / 255.0f ),
-        float3(   0.0f / 255.0f, 108.0f / 255.0f, 251.0f / 255.0f ),
-        float3(   0.0f / 255.0f, 221.0f / 255.0f, 221.0f / 255.0f ),
-        float3(  51.0f / 255.0f, 221.0f / 255.0f,   0.0f / 255.0f ),
-        float3( 255.0f / 255.0f, 252.0f / 255.0f,   0.0f / 255.0f ),
-        float3( 255.0f / 255.0f, 180.0f / 255.0f,   0.0f / 255.0f ),
-        float3( 255.0f / 255.0f, 104.0f / 255.0f,   0.0f / 255.0f ),
-        float3( 226.0f / 255.0f,  22.0f / 255.0f,   0.0f / 255.0f ),
-        float3( 191.0f / 255.0f,   0.0f / 255.0f,  83.0f / 255.0f ),
-        float3( 145.0f / 255.0f,   0.0f / 255.0f,  65.0f / 255.0f )
+        float3(   0.0 / 255.0,   2.0 / 255.0,  91.0 / 255.0 ),
+        float3(   0.0 / 255.0, 108.0 / 255.0, 251.0 / 255.0 ),
+        float3(   0.0 / 255.0, 221.0 / 255.0, 221.0 / 255.0 ),
+        float3(  51.0 / 255.0, 221.0 / 255.0,   0.0 / 255.0 ),
+        float3( 255.0 / 255.0, 252.0 / 255.0,   0.0 / 255.0 ),
+        float3( 255.0 / 255.0, 180.0 / 255.0,   0.0 / 255.0 ),
+        float3( 255.0 / 255.0, 104.0 / 255.0,   0.0 / 255.0 ),
+        float3( 226.0 / 255.0,  22.0 / 255.0,   0.0 / 255.0 ),
+        float3( 191.0 / 255.0,   0.0 / 255.0,  83.0 / 255.0 ),
+        float3( 145.0 / 255.0,   0.0 / 255.0,  65.0 / 255.0 )
     };
 
     const float s = t * 10.0f;
@@ -624,7 +625,7 @@ BEGIN_MAIN( DECLARE_THREAD_GROUP_SIZE( X_SIZE, Y_SIZE, 1 ), DISPATCH_THREAD_ID_S
 
     float3 color = float3( 0.1, 0.1, 0.1 );
     float3 aabbColor = color;
-    float3 perfColor = float3(0.0, 0.0, 0.0);
+    float3 perfColor = float3( 0.0, 0.0, 0.0 );
     float proceduralInvFactor = 1.0;
 
     const uint visMode = gConstants.visualizationMode;
@@ -659,7 +660,7 @@ BEGIN_MAIN( DECLARE_THREAD_GROUP_SIZE( X_SIZE, Y_SIZE, 1 ), DISPATCH_THREAD_ID_S
     rayFlags |= IsGeometryTypeSet( GEOMETRY_TYPE_AABB ) ? 0 : RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
 
     const bool forceNonOpaque = !isHeatMapMode && ( enableFlagFilter || enableGeometryTypeFilter || enableWireframe );
-    rayFlags |= forceNonOpaque ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_FORCE_OPAQUE;
+    rayFlags |= forceNonOpaque ? RAY_FLAG_FORCE_NON_OPAQUE : 0;
     rayFlags |= GetPackedBool( PACKED_BOOL_CULL_OPAQUE ) ? RAY_FLAG_CULL_OPAQUE : 0;
     rayFlags |= GetPackedBool( PACKED_BOOL_CULL_NON_OPAQUE ) ? RAY_FLAG_CULL_NON_OPAQUE : 0;
     rayFlags |= GetPackedBool( PACKED_BOOL_CULL_BACK_FACE ) ? RAY_FLAG_CULL_BACK_FACING_TRIANGLES : 0;
@@ -672,7 +673,7 @@ BEGIN_MAIN( DECLARE_THREAD_GROUP_SIZE( X_SIZE, Y_SIZE, 1 ), DISPATCH_THREAD_ID_S
     {
         bool acceptIteration = isHeatMapMode ? groupIndex == iteration : true;
 
-        for(uint i = 0; i < numSamples && acceptIteration; ++i)
+        for( uint i = 0; i < numSamples && acceptIteration; ++i )
         {
             uint beginTimestamp = GetTimestamp();
             bool hasHitAABB = false;
@@ -680,9 +681,6 @@ BEGIN_MAIN( DECLARE_THREAD_GROUP_SIZE( X_SIZE, Y_SIZE, 1 ), DISPATCH_THREAD_ID_S
             while ( RayQueryProceed( rayQuery ) )
             {
                 bool isAABB = ( RayQueryCandidateType( rayQuery ) == CANDIDATE_PROCEDURAL_PRIMITIVE );
-                if( ( isAABB || forceNonOpaque ) == false )
-                    continue;
-
                 HitDesc hitDesc = _HitDesc();
                 HitDesc_ProcessCandidate( hitDesc, rayQuery );
 

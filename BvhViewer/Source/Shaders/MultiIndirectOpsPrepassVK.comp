@@ -1,0 +1,100 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+ 
+#if defined( HLSL )
+#error "This Shader is GLSL only"
+#else // GLSL
+#extension GL_ARB_shading_language_include : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#include "GLSL_Bridge.h"
+#endif
+
+#include "CPU_Bridge.h"
+#include "HashMap.h"
+
+////////////////////////////////////////////////////////////////////////
+PUSH_CONSTANTS_BINDING( MULTI_INDIRECT_PUSH_CONSTANTS, gConstants, 0 )
+
+STORAGE_STRUCTURED_BUFFER_BINDING( uint,                 inBlasKey,  0 )
+STORAGE_STRUCTURED_BUFFER_BINDING( ClusteredBlasDescGPU, inBlasData, 1 )
+
+////////////////////////////////////////////////////////////////////////
+HASH_MAP_IMPLEMENTATION( Blas, inBlasKey, inBlasData, ClusteredBlasDescGPU, gConstants.blasMapCapacity )
+
+////////////////////////////////////////////////////////////////////////
+BUFFER_REFERENCE( uint, gIndirecOpsCount, 4 )
+BUFFER_REFERENCE( uint64_t, gIndirectAddress, 8 ) // for resolving indirected inputs
+BUFFER_REFERENCE( uint64_t, gDestinationAddress, 8 )
+
+uint64_t GetOpDestinationAddr( const uint64_t dstBufferStartAddr, const uint id )
+{
+    const uint destinationBufferStride = uint( gConstants.destinationBufferStride );
+    const uint64_t dstBufferAddr = destinationBufferStride * id + dstBufferStartAddr;
+    INIT_BUFFER_REFERENCE( uint64_t, gDestinationAddress, dstBufferAddr );
+    const uint64_t dstAddr = gDestinationAddress.data[ 0 ];
+    return dstAddr;
+}
+
+////////////////////////////////////////////////////////////////////////
+uint64_t GetBufferAddress(uint64_t inputAddr, bool isIndirected)
+{
+    if(!isIndirected || inputAddr == 0) return inputAddr;
+    INIT_BUFFER_REFERENCE( uint64_t, gIndirectAddress, inputAddr );
+    return gIndirectAddress.data[ 0 ];
+}
+
+#define OP_TYPE_MOVE_OBJECTS_NV                       uint32_t( 0 )
+#define OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV        uint32_t( 1 )
+#define OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV             uint32_t( 2 )
+#define OP_TYPE_BUILD_TRIANGLE_CLUSTER_TEMPLATE_NV    uint32_t( 3 )
+#define OP_TYPE_INSTANTIATE_TRIANGLE_CLUSTER_NV       uint32_t( 4 )
+
+////////////////////////////////////////////////////////////////////////
+#define X_SIZE CLAS_PARSE_SHDR_X
+#define Y_SIZE CLAS_PARSE_SHDR_Y
+BEGIN_MAIN( DECLARE_THREAD_GROUP_SIZE( X_SIZE, Y_SIZE, 1 ), DISPATCH_THREAD_ID_SEMANTIC( uint3, DTid ) )
+{
+    const uint id = DTid.x;
+    const bool isBlasBuild = gConstants.opType == OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+    uint maxCount = gConstants.maxArgCount;
+    if( id >= maxCount || maxCount == 0 || !isBlasBuild )
+        return;
+
+    uint64_t countsAddr = GetBufferAddress( gConstants.originalCountBufferAddr, _IsIndirectedCount( gConstants.packedBools ) );
+    if( countsAddr != 0 )
+    {
+        INIT_BUFFER_REFERENCE( uint, gIndirecOpsCount, countsAddr )
+        const uint indirectCount = gIndirecOpsCount.data[ 0 ];
+        maxCount = min( indirectCount, maxCount );
+        if( id >= maxCount )
+            return;
+    }
+
+    uint64_t blasAddr = 0;
+    {
+        uint64_t dstBufferStartAddr = GetBufferAddress( gConstants.originalDestinationBufferAddr, _IsIndirectedDestination( gConstants.packedBools ) );
+        const uint destinationBufferStride = uint( gConstants.destinationBufferStride );
+        const uint64_t dstBufferAddr = destinationBufferStride * id + dstBufferStartAddr;
+        INIT_BUFFER_REFERENCE( uint64_t, gDestinationAddress, dstBufferAddr );
+        blasAddr = gDestinationAddress.data[ 0 ];
+    }
+
+    ClusteredBlasDescGPU zeroData = _ClusteredBlasDescGPU();
+    BlasInsert( U64toU2( blasAddr ), zeroData );
+}
+END_MAIN

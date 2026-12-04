@@ -27,20 +27,6 @@
 #include "CPU_Bridge.h"
 #include "HashMap.h"
 
-#if defined( HLSL )
-    #define WAVE_SUM( x )           WaveActiveSum( x )
-    #define WAVE_ANY_TRUE( x )      WaveActiveAnyTrue( x )
-    #define WAVE_IS_FIRST_LANE()    WaveIsFirstLane()
-    #define ATOMIC_ADD( dest, x )   InterlockedAdd( dest, x )
-    #define ATOMIC_OR( dest, x )    InterlockedOr( dest, x )
-#else
-    #define WAVE_SUM( x )           subgroupAdd( x )
-    #define WAVE_ANY_TRUE( x )      subgroupAny( x )
-    #define WAVE_IS_FIRST_LANE()    subgroupElect()
-    #define ATOMIC_ADD( dest, x )   atomicAdd( dest, x )
-    #define ATOMIC_OR( dest, x )    atomicOr( dest, x )
-#endif
-
 ////////////////////////////////////////////////////////////////////////
 PUSH_CONSTANTS_BINDING( MULTI_INDIRECT_BLAS_BUILD_PARSING_CONSTANTS, gDispatchConstants, 0 )
 PUSH_CONSTANTS_BINDING( MULTI_INDIRECT_PUSH_CONSTANTS, gConstants, 1 )

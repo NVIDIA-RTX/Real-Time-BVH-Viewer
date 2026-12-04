@@ -110,15 +110,8 @@
     VK_FUNC_MACRO(vkDestroyBufferView)\
     VK_FUNC_MACRO(vkQueueWaitIdle)\
     VK_FUNC_MACRO(vkCmdCopyBuffer)\
-    VK_FUNC_MACRO(vkGetAccelerationStructureDeviceAddressKHR)
-
-#define VK_DEVICE_DESCRIPTOR_BUFFER_FUNC_MAP(VK_FUNC_MACRO)\
-    VK_FUNC_MACRO(vkGetDescriptorSetLayoutSizeEXT)\
-    VK_FUNC_MACRO(vkGetDescriptorSetLayoutBindingOffsetEXT)\
-    VK_FUNC_MACRO(vkGetDescriptorEXT)\
-    VK_FUNC_MACRO(vkGetBufferDeviceAddress)\
-    VK_FUNC_MACRO(vkCmdBindDescriptorBuffersEXT)\
-    VK_FUNC_MACRO(vkCmdSetDescriptorBufferOffsetsEXT)
+    VK_FUNC_MACRO(vkGetAccelerationStructureDeviceAddressKHR)\
+    VK_FUNC_MACRO(vkSetDebugUtilsObjectNameEXT)
 
 #define DECLARE_ENTRY(name) static PFN_##name name;
 
@@ -134,7 +127,6 @@ DECLARE_ENTRY(vkCreateWaylandSurfaceKHR)
 
 VK_INSTANCE_FUNC_MAP(DECLARE_ENTRY)
 VK_DEVICE_FUNC_MAP(DECLARE_ENTRY)
-VK_DEVICE_DESCRIPTOR_BUFFER_FUNC_MAP(DECLARE_ENTRY)
 
 struct VkDispatchTableInitDesc
 {
@@ -143,7 +135,6 @@ struct VkDispatchTableInitDesc
     void* getDeviceProcAddrFuncPtr;
     void* getInstanceProcAddrFuncPtr;
     void* setDeviceLoaderData;
-    bool enableDescriptorBufferExt;
 };
 
 static void FillVkDispatchTable(const VkDispatchTableInitDesc& desc)
@@ -167,11 +158,6 @@ static void FillVkDispatchTable(const VkDispatchTableInitDesc& desc)
     }
 
     VK_DEVICE_FUNC_MAP(GET_DEVICE_VK_FUNC);
-
-    if(desc.enableDescriptorBufferExt)
-    {
-        VK_DEVICE_DESCRIPTOR_BUFFER_FUNC_MAP(GET_DEVICE_VK_FUNC);
-    }
 
     #if defined(_WIN32)
         GET_INSTANCE_VK_FUNC(vkCreateWin32SurfaceKHR);

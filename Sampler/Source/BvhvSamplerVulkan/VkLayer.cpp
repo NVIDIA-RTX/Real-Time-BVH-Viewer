@@ -31,7 +31,6 @@ SamplerConnection g_Connection = {};
 #define RETURN_FUNC( func ) \
 if( strcmp( pName, #func ) == 0 ) \
 { \
-    /*LOG_DEBUG( "Function address returned: '%s'", pName );*/ \
     return (PFN_vkVoidFunction)& BvhvSampler_##func; \
 }
 ///////////////////////////////////////////////
@@ -151,6 +150,17 @@ struct FeatureState
     bool isEnabled;   // is also enabled
 };
 
+// minimal
+const char* c_MinFeatureNames[] = 
+{
+    "VkPhysicalDeviceAccelerationStructureFeaturesKHR",
+    "VkPhysicalDeviceRayQueryFeaturesKHR",
+    "VkPhysicalDevice16BitStorageFeatures",
+    "VkPhysicalDeviceBufferDeviceAddressFeatures",
+    "VkPhysicalDeviceShaderClockFeaturesKHR",
+    "VkPhysicalDeviceFeatures2::shaderInt16|shaderInt64",
+};
+
 enum class MinVkFeatures : uint8_t
 {
     Rtas,
@@ -167,11 +177,88 @@ enum class OptVkFeatures : uint8_t
     PositionFetch,
     Lss,
     Ptlas,
-    DescriptorBuffer,
     Maintenance5,
+    Clusters,
     Count,
     MINREQ = 0xFF,
 };
+
+inline void LogMinFeatureStateMessage(MinVkFeatures feature, const char* msg)
+{
+    const size_t bufferSize = 512;
+    char buffer[bufferSize] = {};
+    snprintf(buffer, bufferSize, "%s %s", c_MinFeatureNames[uint8_t(feature)], msg);
+    LogMessage("[VkLayer]", buffer);
+}
+
+void* BuildMinimalFeatureChain(std::vector<uint8_t>& blob, FeatureState* features, const void* infopNext)
+{
+    blob.resize(size_t(MinVkFeatures::Count) * sizeof(VkPhysicalDeviceFeatures2), 0);
+
+    auto AppendToBlob = [&features](MinVkFeatures feature, uint8_t*& dst, void* src, size_t size)
+        {
+            memcpy(dst, src, size);
+            dst += size;
+            features[uint8_t(feature)].isChained = true;
+            features[uint8_t(feature)].isEnabled = true;
+            LogMinFeatureStateMessage(feature, "was force enabled by the Layer.");
+        };
+
+    void* pNext = (void*)infopNext;
+    uint8_t* data = blob.data();
+
+    if(!features[uint8_t(MinVkFeatures::Rtas)].isChained)
+    {
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR rtasFeature = {};
+        rtasFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        rtasFeature.pNext = pNext;
+        rtasFeature.accelerationStructure = true;
+        pNext = data;
+        AppendToBlob(MinVkFeatures::Rtas, data, &rtasFeature, sizeof(VkPhysicalDeviceAccelerationStructureFeaturesKHR));
+    }
+
+    if (!features[uint8_t(MinVkFeatures::RayQuery)].isChained)
+    {
+        VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeature = {};
+        rayQueryFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        rayQueryFeature.pNext = pNext;
+        rayQueryFeature.rayQuery = true;
+        pNext = data;
+        AppendToBlob(MinVkFeatures::RayQuery, data, &rayQueryFeature, sizeof(VkPhysicalDeviceRayQueryFeaturesKHR));
+    }
+
+    if (!features[uint8_t(MinVkFeatures::Storage16Bit)].isChained)
+    {
+        VkPhysicalDevice16BitStorageFeatures storage16BitFeature = {};
+        storage16BitFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        storage16BitFeature.pNext = pNext;
+        storage16BitFeature.storageBuffer16BitAccess = true;
+        pNext = data;
+        AppendToBlob(MinVkFeatures::Storage16Bit, data, &storage16BitFeature, sizeof(VkPhysicalDevice16BitStorageFeatures));
+    }
+
+    if (!features[uint8_t(MinVkFeatures::ShaderClock)].isChained)
+    {
+        VkPhysicalDeviceShaderClockFeaturesKHR shaderClockFeature = {};
+        shaderClockFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR;
+        shaderClockFeature.pNext = pNext;
+        shaderClockFeature.shaderSubgroupClock = true;
+        pNext = data;
+        AppendToBlob(MinVkFeatures::ShaderClock, data, &shaderClockFeature, sizeof(VkPhysicalDeviceShaderClockFeaturesKHR));
+    }
+
+    if (!features[uint8_t(MinVkFeatures::DeviceAddr)].isChained)
+    {
+        VkPhysicalDeviceBufferDeviceAddressFeatures physicalDeviceAddrFeature = {};
+        physicalDeviceAddrFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+        physicalDeviceAddrFeature.pNext = pNext;
+        physicalDeviceAddrFeature.bufferDeviceAddress = true;
+        pNext = data;
+        AppendToBlob(MinVkFeatures::DeviceAddr, data, &physicalDeviceAddrFeature, sizeof(VkPhysicalDeviceBufferDeviceAddressFeatures));
+    }
+
+    return pNext;
+}
 
 bool CheckVkFeaturePhysicalSupport(VkPhysicalDevice physicalDevice, VulkanDispatchTable& dt, FeatureState* minFeatureStates, FeatureState* optFeatureStates)
 {
@@ -211,18 +298,19 @@ bool CheckVkFeaturePhysicalSupport(VkPhysicalDevice physicalDevice, VulkanDispat
     maintenance5Feature.pNext = &lssFeature;
 
     // ptlas
-    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBufferFeature = {};
-    descriptorBufferFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
-    descriptorBufferFeature.pNext = &maintenance5Feature;
-
     VkPhysicalDevicePartitionedAccelerationStructureFeaturesNV ptlasFeature = {};
     ptlasFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV;
-    ptlasFeature.pNext = &descriptorBufferFeature;
+    ptlasFeature.pNext = &maintenance5Feature;
+
+    // cluster rtas
+    VkPhysicalDeviceClusterAccelerationStructureFeaturesNV clusterFeature = {};
+    clusterFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV;
+    clusterFeature.pNext = &ptlasFeature;
 
     //
     VkPhysicalDeviceFeatures2 features2 = {};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    features2.pNext = &ptlasFeature;
+    features2.pNext = &clusterFeature;
     dt.vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
     //
 
@@ -230,8 +318,8 @@ bool CheckVkFeaturePhysicalSupport(VkPhysicalDevice physicalDevice, VulkanDispat
         optFeatureStates[uint8_t(OptVkFeatures::PositionFetch)].isSupported = positionFetchFeature.rayTracingPositionFetch;
         optFeatureStates[uint8_t(OptVkFeatures::Lss)].isSupported = lssFeature.linearSweptSpheres && lssFeature.spheres;
         optFeatureStates[uint8_t(OptVkFeatures::Ptlas)].isSupported = ptlasFeature.partitionedAccelerationStructure;
-        optFeatureStates[uint8_t(OptVkFeatures::DescriptorBuffer)].isSupported = descriptorBufferFeature.descriptorBuffer;
         optFeatureStates[uint8_t(OptVkFeatures::Maintenance5)].isSupported = maintenance5Feature.maintenance5;
+        optFeatureStates[uint8_t(OptVkFeatures::Clusters)].isSupported = clusterFeature.clusterAccelerationStructure;
     }
 
     bool requiredFeaturesSupported = true;
@@ -244,15 +332,30 @@ bool CheckVkFeaturePhysicalSupport(VkPhysicalDevice physicalDevice, VulkanDispat
         minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isSupported = features2.features.shaderInt16 && features2.features.shaderInt64;
 
         for (uint8_t i = 0; i < uint8_t(MinVkFeatures::Count); ++i)
-            requiredFeaturesSupported = requiredFeaturesSupported && minFeatureStates[i].isSupported;
+        {
+            bool isSupported = minFeatureStates[i].isSupported;
+            if(isSupported) continue;
+            LogMinFeatureStateMessage(MinVkFeatures(i), "is not supported by the device.");
+            requiredFeaturesSupported = false;
+        }
     }
     return requiredFeaturesSupported;
 }
 
-bool CheckVkFeatureAppState(VkDeviceCreateInfo& deviceCreateInfo, FeatureState* minFeatureStates, FeatureState* optFeatureStates)
+void CheckVkFeatureAppState(VkDeviceCreateInfo& deviceCreateInfo, FeatureState* minFeatureStates, FeatureState* optFeatureStates)
 {
     VkDeviceCreateInfo& info = deviceCreateInfo;
     const VkBaseOutStructure* next = (VkBaseOutStructure*)info.pNext;
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR* rtasFeature = nullptr;
+    VkPhysicalDeviceRayQueryFeaturesKHR* rayQueryFeature = nullptr;
+    VkPhysicalDevice16BitStorageFeatures* storage16bitFeature = nullptr;
+    VkPhysicalDeviceVulkan11Features* device11Features = nullptr;
+    VkPhysicalDeviceShaderClockFeaturesKHR* shaderClockFeature = nullptr;
+    VkPhysicalDeviceBufferDeviceAddressFeatures* deviceAddrFeature = nullptr;
+    VkPhysicalDeviceVulkan12Features* device12Features = nullptr;
+    VkPhysicalDeviceFeatures2* device2Features = nullptr;
+
     while (next)
     {
         switch (next->sType)
@@ -260,58 +363,57 @@ bool CheckVkFeatureAppState(VkDeviceCreateInfo& deviceCreateInfo, FeatureState* 
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR:
         {
             minFeatureStates[uint8_t(MinVkFeatures::Rtas)].isChained = true;
-            VkPhysicalDeviceAccelerationStructureFeaturesKHR* f = (VkPhysicalDeviceAccelerationStructureFeaturesKHR*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::Rtas)].isEnabled = f->accelerationStructure;
+            rtasFeature = (VkPhysicalDeviceAccelerationStructureFeaturesKHR*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::Rtas)].isEnabled = rtasFeature->accelerationStructure;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR:
         {
             minFeatureStates[uint8_t(MinVkFeatures::RayQuery)].isChained = true;
-            VkPhysicalDeviceRayQueryFeaturesKHR* f = (VkPhysicalDeviceRayQueryFeaturesKHR*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::RayQuery)].isEnabled = f->rayQuery;
+            rayQueryFeature = (VkPhysicalDeviceRayQueryFeaturesKHR*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::RayQuery)].isEnabled = rayQueryFeature->rayQuery;
             break;
         }
-
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
         {
             minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isChained = true;
-            VkPhysicalDevice16BitStorageFeatures* f = (VkPhysicalDevice16BitStorageFeatures*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isEnabled = f->storageBuffer16BitAccess;
+            storage16bitFeature = (VkPhysicalDevice16BitStorageFeatures*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isEnabled = storage16bitFeature->storageBuffer16BitAccess;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
         {
             minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isChained = true;
-            VkPhysicalDeviceVulkan11Features* f = (VkPhysicalDeviceVulkan11Features*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isEnabled = f->storageBuffer16BitAccess;
+            device11Features = (VkPhysicalDeviceVulkan11Features*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isEnabled = device11Features->storageBuffer16BitAccess;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR:
         {
             minFeatureStates[uint8_t(MinVkFeatures::ShaderClock)].isChained = true;
-            VkPhysicalDeviceShaderClockFeaturesKHR* f = (VkPhysicalDeviceShaderClockFeaturesKHR*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::ShaderClock)].isEnabled = f->shaderSubgroupClock;
+            shaderClockFeature = (VkPhysicalDeviceShaderClockFeaturesKHR*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::ShaderClock)].isEnabled = shaderClockFeature->shaderSubgroupClock;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
         {
             minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isChained = true;
-            VkPhysicalDeviceBufferDeviceAddressFeatures* f = (VkPhysicalDeviceBufferDeviceAddressFeatures*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isEnabled = f->bufferDeviceAddress;
+            deviceAddrFeature = (VkPhysicalDeviceBufferDeviceAddressFeatures*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isEnabled = deviceAddrFeature->bufferDeviceAddress;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
         {
             minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isChained = true;
-            VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)next;
-            minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isEnabled = f->bufferDeviceAddress;
+            device12Features = (VkPhysicalDeviceVulkan12Features*)next;
+            minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isEnabled = device12Features->bufferDeviceAddress;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
         {
             minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isChained = true;
-            VkPhysicalDeviceFeatures2* f = (VkPhysicalDeviceFeatures2*)next;
-            const bool core = (f->features.shaderInt64 && f->features.shaderInt16);
+            device2Features = (VkPhysicalDeviceFeatures2*)next;
+            const bool core = (device2Features->features.shaderInt64 && device2Features->features.shaderInt16);
             minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isEnabled = core;
             break;
         }
@@ -332,13 +434,6 @@ bool CheckVkFeatureAppState(VkDeviceCreateInfo& deviceCreateInfo, FeatureState* 
             optFeatureStates[uint8_t(OptVkFeatures::Lss)].isChained = true;
             VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV* f = (VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV*)next;
             optFeatureStates[uint8_t(OptVkFeatures::Lss)].isEnabled = (f->linearSweptSpheres && f->spheres);
-            break;
-        }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT:
-        {
-            optFeatureStates[uint8_t(OptVkFeatures::DescriptorBuffer)].isChained = true;
-            VkPhysicalDeviceDescriptorBufferFeaturesEXT* f = (VkPhysicalDeviceDescriptorBufferFeaturesEXT*)next;
-            optFeatureStates[uint8_t(OptVkFeatures::DescriptorBuffer)].isEnabled = f->descriptorBuffer;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV:
@@ -362,8 +457,14 @@ bool CheckVkFeatureAppState(VkDeviceCreateInfo& deviceCreateInfo, FeatureState* 
             optFeatureStates[uint8_t(OptVkFeatures::Maintenance5)].isEnabled = f->maintenance5;
             break;
         }
-        default:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV:
+        {
+            optFeatureStates[uint8_t(OptVkFeatures::Clusters)].isChained = true;
+            VkPhysicalDeviceClusterAccelerationStructureFeaturesNV* f = (VkPhysicalDeviceClusterAccelerationStructureFeaturesNV*)next;
+            optFeatureStates[uint8_t(OptVkFeatures::Clusters)].isEnabled = f->clusterAccelerationStructure;
             break;
+        }
+        default: break;
         }
         next = next->pNext;
     }
@@ -371,14 +472,60 @@ bool CheckVkFeatureAppState(VkDeviceCreateInfo& deviceCreateInfo, FeatureState* 
     if (info.pEnabledFeatures)
     {
         minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isChained = true;
-        const bool core = (deviceCreateInfo.pEnabledFeatures->shaderInt64 && deviceCreateInfo.pEnabledFeatures->shaderInt16);
+        const bool core = (info.pEnabledFeatures->shaderInt64 && info.pEnabledFeatures->shaderInt16);
         minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isEnabled = core;
     }
 
-    bool requiredFeaturesEnabled = true;
-    for (uint8_t i = 0; i < uint8_t(MinVkFeatures::Count); ++i)
-        requiredFeaturesEnabled = requiredFeaturesEnabled && minFeatureStates[i].isEnabled;
-    return requiredFeaturesEnabled;
+    if(minFeatureStates[uint8_t(MinVkFeatures::Rtas)].isEnabled)
+    { // if rtas is enabled, assume RT workload and force enable all the other chained minreq features
+        if(rayQueryFeature)
+        {
+            rayQueryFeature->rayQuery = true;
+            minFeatureStates[uint8_t(MinVkFeatures::RayQuery)].isEnabled = true;
+        }
+
+        if(device11Features)
+        {
+            device11Features->storageBuffer16BitAccess = true;
+            minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isEnabled = true;
+        }
+        else if(storage16bitFeature)
+        {
+            storage16bitFeature->storageBuffer16BitAccess;
+            minFeatureStates[uint8_t(MinVkFeatures::Storage16Bit)].isEnabled = true;
+        }
+
+        if(shaderClockFeature)
+        {
+            shaderClockFeature->shaderSubgroupClock = true;
+            minFeatureStates[uint8_t(MinVkFeatures::ShaderClock)].isEnabled = true;
+        }
+
+        if(deviceAddrFeature)
+        {
+            deviceAddrFeature->bufferDeviceAddress = true;
+            minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isEnabled = true;
+        }
+        else if(device12Features)
+        {
+            device12Features->bufferDeviceAddress = true;
+            minFeatureStates[uint8_t(MinVkFeatures::DeviceAddr)].isEnabled = true;
+        }
+
+        if(device2Features)
+        {
+            device2Features->features.shaderInt16 = true;
+            device2Features->features.shaderInt64 = true;
+            minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isEnabled = true;
+        }
+        else if(info.pEnabledFeatures)
+        {
+            VkPhysicalDeviceFeatures& features = *(VkPhysicalDeviceFeatures*)info.pEnabledFeatures;
+            features.shaderInt64 = true;
+            features.shaderInt16 = true;
+            minFeatureStates[uint8_t(MinVkFeatures::CoreFeatures)].isEnabled = true;
+        }
+    }
 }
 
 struct ExtensionHelper
@@ -391,7 +538,7 @@ struct ExtensionHelper
     bool appEnabled = false;
 };
 
-bool CheckExtensionState(VkPhysicalDevice physicalDevice, VulkanDispatchTable& dt, std::vector<const char*>& appExtensions, ExtensionHelper* extensionList, size_t count)
+bool ValidateExtensions(VkPhysicalDevice physicalDevice, VulkanDispatchTable& dt, std::vector<const char*>& appExtensions, ExtensionHelper* extensionList, size_t count)
 {
     bool check = true;
     { // device support
@@ -426,6 +573,18 @@ bool CheckExtensionState(VkPhysicalDevice physicalDevice, VulkanDispatchTable& d
                     extensionList[inId].appEnabled = true;
             }
         }
+    }
+
+    for (size_t i = 0; i < count && check; ++i)
+    { // append missing minreq extension
+        ExtensionHelper& ext = extensionList[i];
+        bool needToAppend = ext.feature == OptVkFeatures::MINREQ;
+        needToAppend = needToAppend && ext.deviceSupported;
+        needToAppend = needToAppend && ext.appEnabled == false;
+        if(needToAppend == false)
+            continue;
+        appExtensions.push_back(ext.str);
+        ext.appEnabled = true;
     }
 
     return check;
@@ -464,6 +623,7 @@ VkResult VKAPI_CALL BvhvSampler_vkCreateDevice(VkPhysicalDevice physicalDevice, 
 
     VkDeviceCreateInfo info = *pCreateInfo;
     std::vector<const char*> appExtensions(info.ppEnabledExtensionNames, info.ppEnabledExtensionNames + info.enabledExtensionCount);
+    std::vector<uint8_t> blob = {};
 
     FeatureState minFeatureStates[uint8_t(MinVkFeatures::Count)] = {};
     FeatureState optFeatureStates[uint8_t(OptVkFeatures::Count)] = {};
@@ -471,8 +631,12 @@ VkResult VKAPI_CALL BvhvSampler_vkCreateDevice(VkPhysicalDevice physicalDevice, 
     bool validation = g_Connection.IsOpened();
     if (validation)
         validation = CheckVkFeaturePhysicalSupport(physicalDevice, instanceData->dispatchTable, minFeatureStates, optFeatureStates);
+
     if(validation)
-        validation = CheckVkFeatureAppState(info, minFeatureStates, optFeatureStates);
+    {
+        CheckVkFeatureAppState(info, minFeatureStates, optFeatureStates);
+        info.pNext = BuildMinimalFeatureChain(blob, minFeatureStates, info.pNext);
+    }
 
     ExtensionHelper extensionList[ ] =
     {
@@ -488,13 +652,14 @@ VkResult VKAPI_CALL BvhvSampler_vkCreateDevice(VkPhysicalDevice physicalDevice, 
         ExtensionHelper(OptVkFeatures::Maintenance5, VK_KHR_MAINTENANCE_5_EXTENSION_NAME),
         // ptlas
         ExtensionHelper(OptVkFeatures::Ptlas, VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME),
-        ExtensionHelper(OptVkFeatures::DescriptorBuffer, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME),
         // position fetch
-        ExtensionHelper(OptVkFeatures::PositionFetch, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME)
+        ExtensionHelper(OptVkFeatures::PositionFetch, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME),
+        // cluster
+        ExtensionHelper(OptVkFeatures::Clusters, VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME),
     };
 
     if(validation)
-        validation = CheckExtensionState(physicalDevice, instanceData->dispatchTable, appExtensions, extensionList, std::size(extensionList));
+        validation = ValidateExtensions(physicalDevice, instanceData->dispatchTable, appExtensions, extensionList, std::size(extensionList));
 
     std::vector<VkDeviceQueueCreateInfo> newQueueCreateInfo(info.queueCreateInfoCount);
     std::vector<float> graphicsQueuePriorities;
@@ -591,7 +756,10 @@ VkResult VKAPI_CALL BvhvSampler_vkCreateDevice(VkPhysicalDevice physicalDevice, 
     const VkResult result = createDevice(physicalDevice, &info, pAllocator, pDevice);
 
     if(result != VK_SUCCESS)
+    {
+        LogMessage("VkLayer", "Device creation has failed!");
         return result;
+    }
 
     ScopedLock scopedLock = ScopedLock(g_GlobalLock);
 
@@ -642,22 +810,24 @@ VkResult VKAPI_CALL BvhvSampler_vkCreateDevice(VkPhysicalDevice physicalDevice, 
     }
 
     if (!internalGraphicsQueue)
+    {
+        LogMessage("VkLayer", "Failed to obtain a graphics queue.");
         return result;
+    }
 
     bool enableLss = false;
     bool enablePositionFetch = false;
-    bool enableDescriptorBuffers = false;
+    bool enableClusters = false;
     {
         enableLss = VerifyExtnesionAndFeatureReadiness(OptVkFeatures::Lss, optFeatureStates, extensionList, std::size(extensionList));
         enableLss = enableLss && VerifyExtnesionAndFeatureReadiness(OptVkFeatures::Maintenance5, optFeatureStates, extensionList, std::size(extensionList));
         enablePositionFetch = VerifyExtnesionAndFeatureReadiness(OptVkFeatures::PositionFetch, optFeatureStates, extensionList, std::size(extensionList));
-        enableDescriptorBuffers = VerifyExtnesionAndFeatureReadiness(OptVkFeatures::DescriptorBuffer, optFeatureStates, extensionList, std::size(extensionList));
-        enableDescriptorBuffers = enableDescriptorBuffers && VerifyExtnesionAndFeatureReadiness(OptVkFeatures::Ptlas, optFeatureStates, extensionList, std::size(extensionList));
+        enableClusters = VerifyExtnesionAndFeatureReadiness(OptVkFeatures::Clusters, optFeatureStates, extensionList, std::size(extensionList));
     }
 
     deviceData->bvhViewer = new NvBvhViewerVK();
     if (deviceData->bvhViewer)
-    {
+    { 
         NvBvhViewerVK::InitDesc initDesc = {};
         initDesc.vkPhysicalDevice = deviceData->physicalDevice;
         initDesc.vkDevice = deviceData->device;
@@ -673,7 +843,7 @@ VkResult VKAPI_CALL BvhvSampler_vkCreateDevice(VkPhysicalDevice physicalDevice, 
         initDesc.hasComputeQueue = hasComputeQueue;
         initDesc.enableLss = enableLss;
         initDesc.enablePositionFetch = enablePositionFetch;
-        initDesc.enableDescriptorBuffers = enableDescriptorBuffers;
+        initDesc.enableClusterRtas = enableClusters;
         initDesc.logMessageCallback = LogViewerMessage;
         deviceData->bvhViewer->Initialize(initDesc);
         deviceData->bvhViewer->Launch();
@@ -990,13 +1160,37 @@ void VKAPI_CALL BvhvSampler_vkCmdBuildPartitionedAccelerationStructuresNV(VkComm
         deviceData->bvhViewer->OnBuildPartitionedAccelerationStructuresNV(commandBuffer, pBuildInfo);
 }
 
+void VKAPI_CALL BvhvSampler_vkCmdBuildClusterAccelerationStructureIndirectNV(VkCommandBuffer commandBuffer, const VkClusterAccelerationStructureCommandsInfoNV* pCommandInfos)
+{
+    DeviceData* deviceData = FindInMap(g_DeviceDataMap, GetKey(commandBuffer));
+    if (deviceData == nullptr)
+    {
+        LogMessage("[VkLayer]", "BvhvSampler_vkCmdBuildClusterAccelerationStructureIndirectNV: Failed to retrieve device data from VkCommandBuffer");
+        return;
+    }
+
+    deviceData->dispatchTable.vkCmdBuildClusterAccelerationStructureIndirectNV(commandBuffer, pCommandInfos);
+
+    if (deviceData->bvhViewer == nullptr)
+        return;
+
+    static bool inlineRendering = g_Connection.IsOpened() ? g_Connection.GetViewerDesc().inlineRendering : false;
+    if (inlineRendering)
+    {
+        if (!deviceData->stateTracker.CanRestore(commandBuffer))
+            return;
+        if (deviceData->bvhViewer->OnBuildClusterAccelerationStructureIndirectNV(commandBuffer, pCommandInfos))
+            deviceData->stateTracker.Restore(commandBuffer, deviceData->dispatchTable);
+    }
+}
+
 VkResult VKAPI_CALL BvhvSampler_vkBeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo)
 {
     DeviceData* deviceData = FindInMap(g_DeviceDataMap, GetKey(commandBuffer));
     if (deviceData == nullptr)
     {
         LogMessage("[VkLayer]", "BvhvSampler_vkBeginCommandBuffer: Failed to retrieve device data from VkCommandBuffer");
-        return VK_ERROR_UNKNOWN; //TODO LOG:
+        return VK_ERROR_UNKNOWN;
     }
 
     deviceData->stateTracker.Open(commandBuffer);
@@ -1093,6 +1287,7 @@ EXPORT PFN_vkVoidFunction VKAPI_CALL BvhvSampler_vkGetDeviceProcAddr(VkDevice de
             RETURN_FUNC(vkCmdBindPipeline);
             RETURN_FUNC(vkCmdBindDescriptorSets);
             RETURN_FUNC(vkCmdPushConstants);
+            RETURN_FUNC(vkCmdBuildClusterAccelerationStructureIndirectNV);
         }
     }
 

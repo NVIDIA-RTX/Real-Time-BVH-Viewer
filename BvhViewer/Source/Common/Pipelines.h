@@ -14,7 +14,9 @@
 
 enum class DescriptorTypes
 {
+#if defined( VIEWER_API_D3D12 )
     Tlas,
+#endif
     TypedBuffer,
     RawBuffer,
     RawBufferStorage,
@@ -62,6 +64,10 @@ enum class Pipelines
     IndirectOpsDispatcher,
 #endif // VIEWER_API_D3D12 
     IndirectOpsParser,
+#if defined( VIEWER_API_VK )
+    MiPrepass,
+    MiParser,
+#endif
     Count
 };
 
@@ -88,7 +94,12 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
     },
     { // BvhVisualization
         {
+            #if defined( VIEWER_API_D3D12 )
             { BvhViewerResources::Tlas, DescriptorTypes::Tlas, ResourceFormats::Unknown, 0 },
+            #elif defined( VIEWER_API_VK )
+            { BvhViewerResources::Tlas, DescriptorTypes::StructuredBuffer, ResourceFormats::Unknown, sizeof(uint64_t) },
+            #endif
+
             { BvhViewerResources::BlasHashes, DescriptorTypes::TypedBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::BlasDescs, DescriptorTypes::TypedBuffer, ResourceFormats::Rgb32_Uint, 0 },
             { BvhViewerResources::GeometryDescs, DescriptorTypes::TypedBuffer, ResourceFormats::R8_Uint, 0 },
@@ -97,10 +108,8 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
             { BvhViewerResources::OutputTexture, DescriptorTypes::StorageTexture, ResourceFormats::Rgb10A2_Unorm, 0 },
             { BvhViewerResources::FeedbackBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(FeedbackBufferLayout) },
 
-            #if defined( VIEWER_API_D3D12 )
-            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiBlasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClusteredBlasDescGPU) },
-            #endif
 
             #if defined( VIEWER_API_D3D12 )
             { BvhViewerResources::GpuVendorReserved, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, 0 },
@@ -110,10 +119,14 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
         },
         #if defined( VIEWER_API_VK )
         {
-            { (void*)g_BvhVisualization_spirv_Base, sizeof(g_BvhVisualization_spirv_Base) },                    // no LSS, no Position fetch
-            { (void*)g_BvhVisualization_spirv_LSS, sizeof(g_BvhVisualization_spirv_LSS) },                      // with LSS, requires spirv1.4 + LSS ext on device creation
-            { (void*)g_BvhVisualization_spirv_PositionFetch, sizeof(g_BvhVisualization_spirv_PositionFetch) },  // with Position Fetch, requires VK_KHR_ray_tracing_position_fetch ext on device creation
-            { (void*)g_BvhVisualization_spirv_Full, sizeof(g_BvhVisualization_spirv_Full) },                    // LSS + Position Fetch
+            { (void*)g_BvhVisualization_spirv_Base,         sizeof(g_BvhVisualization_spirv_Base) },        // no LSS, no Position fetch, no Clusters
+            { (void*)g_BvhVisualization_spirv_LSS,          sizeof(g_BvhVisualization_spirv_LSS) },         // with LSS, requires spirv1.4 + LSS ext on device creation
+            { (void*)g_BvhVisualization_spirv_PF,           sizeof(g_BvhVisualization_spirv_PF) },          // with Position Fetch, requires VK_KHR_ray_tracing_position_fetch ext on device creation
+            { (void*)g_BvhVisualization_spirv_Cluster,      sizeof(g_BvhVisualization_spirv_Cluster) },     // with Clusters, requires VK_NV_cluster_acceleration_structure ext on device creation
+            { (void*)g_BvhVisualization_spirv_LSS_PF,       sizeof(g_BvhVisualization_spirv_LSS_PF) },      // permute
+            { (void*)g_BvhVisualization_spirv_LSS_Cluster,  sizeof(g_BvhVisualization_spirv_LSS_Cluster) }, // permute
+            { (void*)g_BvhVisualization_spirv_PF_Cluster,   sizeof(g_BvhVisualization_spirv_PF_Cluster) },  // permute
+            { (void*)g_BvhVisualization_spirv_Full,         sizeof(g_BvhVisualization_spirv_Full) },        // all in
         },
         #else // D3D12
         {
@@ -162,13 +175,13 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
 
             { BvhViewerResources::MiPushConstants, DescriptorTypes::PushConstants, ResourceFormats::Unknown, sizeof(MultiIndirectPushConstantsLayout) },
 
-            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiTemplateDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
 
-            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiClasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
 
-            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiBlasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClusteredBlasDescGPU) },
         },
         {
@@ -184,10 +197,10 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
 
             { BvhViewerResources::MiPushConstants, DescriptorTypes::PushConstants, ResourceFormats::Unknown, sizeof(MultiIndirectPushConstantsLayout) },
 
-            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiTemplateDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
 
-            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiClasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
         },
         {
@@ -203,10 +216,10 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
 
             { BvhViewerResources::MiPushConstants, DescriptorTypes::PushConstants, ResourceFormats::Unknown, sizeof(MultiIndirectPushConstantsLayout) },
 
-            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiTemplateDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
 
-            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiClasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
         },
         {
@@ -225,7 +238,7 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
 
             { BvhViewerResources::MiArgBuffer, DescriptorTypes::RawBufferStorage, ResourceFormats::Unknown, 0 },
 
-            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiBlasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClusteredBlasDescGPU) },
         },
         {
@@ -240,10 +253,10 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
 
             { BvhViewerResources::MiPushConstants, DescriptorTypes::PushConstants, ResourceFormats::Unknown, sizeof(MultiIndirectPushConstantsLayout) },
 
-            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiClasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
 
-            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageTypedBuffer, ResourceFormats::R32_Uint, 0 },
+            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, 0 },
             { BvhViewerResources::MiBlasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClusteredBlasDescGPU) },
         },
         {
@@ -290,6 +303,36 @@ const CommonPipelineDesc g_ViewerPipelineDescs[uint32_t(Pipelines::Count)] =
             { (void*)g_IndirectOpsParserVK_spirv, sizeof(g_IndirectOpsParserVK_spirv) },
         },
         L"IndirectParserVK_Compute"
+    },
+    { // Cluster operation prepass
+        {
+            { BvhViewerResources::MiPushConstants, DescriptorTypes::PushConstants, ResourceFormats::Unknown, sizeof(MultiIndirectPushConstantsLayout) },
+
+            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, sizeof(uint32_t) },
+            { BvhViewerResources::MiBlasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClusteredBlasDescGPU) },
+        },
+        {
+            { (void*)g_MultiIndirectOpsPrepassVK_spirv, sizeof(g_MultiIndirectOpsPrepassVK_spirv) },
+        },
+        L"MultiIndirectOpsPrepassVK_Compute"
+    },
+    { // Cluster operation parser
+        {
+            { BvhViewerResources::MiPushConstants, DescriptorTypes::PushConstants, ResourceFormats::Unknown, sizeof(MultiIndirectPushConstantsLayout) },
+
+            { BvhViewerResources::MiTemplateKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, sizeof(uint32_t) },
+            { BvhViewerResources::MiTemplateDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
+
+            { BvhViewerResources::MiClasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, sizeof(uint32_t) },
+            { BvhViewerResources::MiClasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClasBuildDescGPU) },
+
+            { BvhViewerResources::MiBlasKeysBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::R32_Uint, sizeof(uint32_t) },
+            { BvhViewerResources::MiBlasDataBuffer, DescriptorTypes::StorageStructuredBuffer, ResourceFormats::Unknown, sizeof(ClusteredBlasDescGPU) },
+        },
+        {
+            { (void*)g_MultiIndirectOpsParserVK_spirv, sizeof(g_MultiIndirectOpsParserVK_spirv) },
+        },
+        L"MultiIndirectOpsParserVK_Compute"
     }
     #endif
 };
@@ -306,16 +349,26 @@ inline uint32_t GetPermutationId(Pipelines pipeline, Vendor vendor)
     return 0;
 }
 #else
-inline uint32_t GetPermutationId(Pipelines pipeline, bool enableLss, bool enablePositionFetch)
+inline uint32_t GetPermutationId(Pipelines pipeline, bool enableLss, bool enablePositionFetch, bool enableClusters)
 {
     if (pipeline != Pipelines::BvhVisualization)
         return 0;
-    if (enableLss && enablePositionFetch)
-        return 3;
-    if (!enableLss && enablePositionFetch)
-        return 2;
-    if (enableLss && !enablePositionFetch)
+
+    if (enableLss && !enablePositionFetch && !enableClusters)
         return 1;
+    if (!enableLss && enablePositionFetch && !enableClusters)
+        return 2;
+    if (!enableLss && !enablePositionFetch && enableClusters)
+        return 3;
+    if (enableLss && enablePositionFetch && !enableClusters)
+        return 4;
+    if (enableLss && !enablePositionFetch && enableClusters)
+        return 5;
+    if (!enableLss && enablePositionFetch && enableClusters)
+        return 6;
+    if (enableLss && enablePositionFetch && enableClusters)
+        return 7;
+
     return 0;
 }
 #endif

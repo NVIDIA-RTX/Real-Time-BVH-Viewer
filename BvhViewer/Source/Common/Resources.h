@@ -47,15 +47,19 @@ enum class BvhViewerResources
     // internal static buffers
     FeedbackBuffer,
     ConstantBuffer,
+#if defined( VIEWER_API_VK )
+    Tlas,
+#endif
     IndirectOpsCountInternal,
 
     //push constants
     RenderPushConstants,
     PtlasIndirectPushConstants,
 
-#if defined( VIEWER_API_D3D12 )
     // multi indirect. all root
     MiPushConstants,
+
+#if defined( VIEWER_API_D3D12 )
     MiBlasBuildPushConstants,
     MiSmallArgBuffer,
     MiArgBuffer,
@@ -68,6 +72,7 @@ enum class BvhViewerResources
     MiResolvedCountBuffer,       // buffer resolved from indirected original in case of indirection
     MiResolvedInputBuffer,       //
     MiResolvedDestinationBuffer, //
+#endif // VIEWER_API_D3D12
 
     MiTemplateKeysBuffer,
     MiTemplateDataBuffer,
@@ -80,17 +85,21 @@ enum class BvhViewerResources
 
     MiStart = MiPushConstants,
     MiEnd = MiBlasDataBuffer,
-#endif // VIEWER_API_D3D12
 
     //external
+#if defined( VIEWER_API_D3D12 )
     Tlas,
+#endif
     InstanceDescExternal,
 
     IndirectOpsBufferExternal,
     IndirectOpsCountExternal,
     IndirectOpsData,
 
+#if defined( VIEWER_API_D3D12 )
     GpuVendorReserved,
+#endif
+
     Count,
 
     // constants
@@ -107,7 +116,7 @@ enum class BvhViewerResources
 #if defined( VIEWER_API_D3D12 )
     StaticBuffersEnd = IndirectOpsCountInternal,
 #else
-    StaticBuffersEnd = ConstantBuffer,
+    StaticBuffersEnd = Tlas,
 #endif
 
     NumDynamicBuffers = DynamicBuffersEnd - DynamicBuffersBegin + 1,
@@ -138,10 +147,15 @@ inline BufferGroup GetBufferGroup(BvhViewerResources resource)
     {
         switch (resource)
         {
+
         case BvhViewerResources::InstanceDescInternal:
         case BvhViewerResources::UploadBuffer:
             bufferGroup = BufferGroup::PerTlas;
             break;
+
+#if defined( VIEWER_API_VK )
+        case BvhViewerResources::Tlas:
+#endif
         case BvhViewerResources::FeedbackBuffer:
         case BvhViewerResources::ReadbackBuffer:
         case BvhViewerResources::BlasDescs:

@@ -27,7 +27,7 @@
 PUSH_CONSTANTS_BINDING( PUSH_CONSTANTS_LAYOUT, gConstants, 0 )
 STORAGE_STRUCTURED_BUFFER_BINDING( TlasInstanceDesc, outInstanceDescs, 0 )
 
-BUFFER_REFERENCE( uint, gIndirecOpsCount, 8 )
+BUFFER_REFERENCE( uint, gIndirecOpsCount, 4 )
 BUFFER_REFERENCE( IndirectOpDesc, gIndirectOpsBuffer, 8 )
 BUFFER_REFERENCE( WriteInstanceOpDesc, gInstanceWriteOps, 8 )
 BUFFER_REFERENCE( UpdateInstanceOpDesc, gInstanceUpdateOps, 8 )
